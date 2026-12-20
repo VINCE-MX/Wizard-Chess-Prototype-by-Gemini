@@ -133,6 +133,56 @@
             line-height: 1;
             filter: drop-shadow(0 1px 2px rgba(0,0,0,0.9));
         }
+
+        /* Online Guest (Onyx) Blue Theme Overrides */
+        body.onyx-theme .gothic-panel {
+            background: linear-gradient(145deg, rgba(12, 18, 30, 0.84), rgba(6, 10, 18, 0.92));
+            border-color: rgba(102, 178, 255, 0.38);
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.72), inset 0 0 18px rgba(70, 145, 255, 0.08);
+        }
+        body.onyx-theme .gothic-btn {
+            background: linear-gradient(180deg, rgba(22, 34, 54, 0.88), rgba(11, 18, 30, 0.96));
+            border-color: rgba(102, 178, 255, 0.45);
+            color: #d6eaff;
+        }
+        body.onyx-theme .gothic-btn:hover {
+            background: linear-gradient(180deg, rgba(36, 58, 92, 0.95), rgba(18, 30, 48, 0.98));
+            border-color: rgba(135, 206, 255, 0.95);
+            color: #eef6ff;
+            box-shadow: 0 0 14px rgba(85, 165, 255, 0.4);
+        }
+        body.onyx-theme .gothic-btn.active-mode {
+            border-color: #76b8ff;
+            background: linear-gradient(180deg, rgba(30, 74, 130, 0.88), rgba(16, 40, 76, 0.96));
+            box-shadow: 0 0 16px rgba(118, 184, 255, 0.45);
+        }
+        body.onyx-theme .gothic-scroll::-webkit-scrollbar-thumb {
+            background: rgba(102, 178, 255, 0.45);
+        }
+        body.onyx-theme .gothic-scroll::-webkit-scrollbar-thumb:hover {
+            background: rgba(135, 206, 255, 0.8);
+        }
+        body.onyx-theme .text-amber-100,
+        body.onyx-theme .text-amber-200,
+        body.onyx-theme .text-amber-300 {
+            color: #b8dcff !important;
+        }
+        body.onyx-theme .text-amber-200\/70,
+        body.onyx-theme .text-amber-200\/80,
+        body.onyx-theme .text-amber-300\/70,
+        body.onyx-theme .text-amber-300\/80,
+        body.onyx-theme .text-amber-400\/70 {
+            color: rgba(145, 198, 255, 0.78) !important;
+        }
+        body.onyx-theme .border-amber-500\/15,
+        body.onyx-theme .border-amber-500\/20,
+        body.onyx-theme .border-amber-500\/30,
+        body.onyx-theme .border-amber-400\/60 {
+            border-color: rgba(102, 178, 255, 0.3) !important;
+        }
+        body.onyx-theme .bg-amber-900\/50 {
+            background-color: rgba(20, 52, 96, 0.55) !important;
+        }
     </style>
 </head>
 <body>
@@ -191,6 +241,12 @@
             </button>
             <button id="btn-mode-online" class="gothic-btn text-[11px] px-2.5 py-1.5 rounded-lg" title="Online room-code multiplayer">
                 Online
+            </button>
+            <button id="btn-offer-draw" class="gothic-btn hidden text-[11px] px-2.5 py-1.5 rounded-lg" title="Offer a draw (once per game)">
+                Draw
+            </button>
+            <button id="btn-resign" class="gothic-btn hidden text-[11px] px-2.5 py-1.5 rounded-lg border-red-500/50 text-red-200 hover:border-red-400" title="Resign the current online match">
+                Resign
             </button>
             <button id="btn-undo" class="gothic-btn text-[11px] px-2.5 py-1.5 rounded-lg" title="Undo last move">
                 Undo
@@ -277,6 +333,21 @@
                 </button>
                 <button id="gameover-close-btn" class="gothic-btn px-4 py-2.5 rounded-xl text-sm tracking-wider">
                     Inspect Board
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Incoming Draw Offer Notification Toast (Online Only) -->
+    <div id="draw-offer-toast" class="fixed top-4 left-1/2 -translate-x-1/2 z-30 hidden">
+        <div class="gothic-panel rounded-xl px-4 py-3 border-amber-400/60 flex flex-col sm:flex-row items-center gap-3 shadow-[0_0_28px_rgba(212,175,55,0.28)]">
+            <span class="font-gothic text-xs tracking-wider text-amber-200">Opponent offers a Draw</span>
+            <div class="flex items-center gap-2">
+                <button id="btn-accept-draw" class="gothic-btn active-mode text-[11px] px-3 py-1 rounded-lg">
+                    Accept
+                </button>
+                <button id="btn-decline-draw" class="gothic-btn text-[11px] px-3 py-1 rounded-lg border-red-500/40 text-red-200">
+                    Decline
                 </button>
             </div>
         </div>
@@ -1070,7 +1141,7 @@
         const matOnyx = new THREE.MeshStandardMaterial({ color: 0x1d1a26, map: obsidianTex, roughness: 0.22, metalness: 0.35 });
         const matOnyxTrim = new THREE.MeshStandardMaterial({ color: 0x6f7f99, roughness: 0.3, metalness: 0.78 });
         const matOnyxGlow = new THREE.MeshBasicMaterial({ color: 0x76b8ff });
-
+        const matBoardFrameBlue = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.26, metalness: 0.82 });
         const ambientLight = new THREE.AmbientLight(0x4a3d4f, 0.75);
         scene.add(ambientLight);
 
@@ -1180,10 +1251,12 @@
         frameW.position.set(-frameOffset, -0.04, 0);
         const frameE = new THREE.Mesh(frameGeoV, matIvoryTrim);
         frameE.position.set(frameOffset, -0.04, 0);
+        const boardFrameMeshes = [];
         for (const f of [frameN, frameS, frameW, frameE]) {
             f.receiveShadow = true;
             f.castShadow = true;
             boardGroup.add(f);
+            boardFrameMeshes.push(f);
         }
 
         const cornerOff = SQUARE_SIZE * 4 + 0.46;
@@ -1194,6 +1267,7 @@
                 finial.position.set(cx, 0.04, cz);
                 finial.castShadow = true;
                 boardGroup.add(finial);
+                boardFrameMeshes.push(finial);
             }
         }
 
@@ -1397,8 +1471,9 @@
             };
 
             if (lastMove) {
-                glowTile(lastMove.from.r, lastMove.from.c, 0x8f6b18, 0.28);
-                glowTile(lastMove.to.r, lastMove.to.c, 0xb88b22, 0.36);
+                // Normal green on starting square, dark green on landing square for both sides
+                glowTile(lastMove.from.r, lastMove.from.c, 0x4caf50, 0.48);
+                glowTile(lastMove.to.r, lastMove.to.c, 0x145a32, 0.78);
             }
             if (checkKingPos) {
                 glowTile(checkKingPos.r, checkKingPos.c, 0xc91e1e, 0.72);
@@ -1811,6 +1886,29 @@
         let onlineColor = null; // WHITE (host) or BLACK (guest)
         let currentRoomCode = '';
         let copyResetTimer = null;
+        let onlineGameOver = null; // { title, desc, icon }
+        let myDrawOfferUsed = false;
+
+        function hideDrawOfferToast() {
+            const toast = document.getElementById('draw-offer-toast');
+            if (toast) toast.classList.add('hidden');
+        }
+
+        function setOnlineActionButtonsVisible(visible) {
+            const drawBtn = document.getElementById('btn-offer-draw');
+            const resignBtn = document.getElementById('btn-resign');
+            if (!drawBtn || !resignBtn) return;
+            drawBtn.classList.toggle('hidden', !visible);
+            resignBtn.classList.toggle('hidden', !visible);
+        }
+
+        function resetDrawButton() {
+            const drawBtn = document.getElementById('btn-offer-draw');
+            if (!drawBtn) return;
+            drawBtn.disabled = false;
+            drawBtn.textContent = 'Draw';
+            drawBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+        }
 
         function resetCopyButton() {
             if (copyResetTimer) {
@@ -1821,171 +1919,12 @@
             if (copyBtn) copyBtn.textContent = 'Copy';
         }
 
-        function generateRoomCode() {
-            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let code = '';
-            for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
-            return code;
-        }
-
-        function setOnlineStatus(msg, isError = false) {
-            const el = document.getElementById('online-status');
-            if (!el) return;
-            el.textContent = msg;
-            el.className = isError
-                ? 'text-xs italic text-red-400 min-h-[18px] mb-3'
-                : 'text-xs italic text-amber-200/80 min-h-[18px] mb-3';
-        }
-
-        function cleanupOnline() {
-            if (conn) {
-                try { conn.close(); } catch (e) {}
-                conn = null;
+        function applyPlayerTheme(isOnyx) {
+            document.body.classList.toggle('onyx-theme', isOnyx);
+            const targetMat = isOnyx ? matBoardFrameBlue : matIvoryTrim;
+            for (const mesh of boardFrameMeshes) {
+                mesh.material = targetMat;
             }
-            if (peer) {
-                try { peer.destroy(); } catch (e) {}
-                peer = null;
-            }
-            onlineColor = null;
-            currentRoomCode = '';
-            resetCopyButton();
-            const hostWrap = document.getElementById('host-code-wrap');
-            const hostDisplay = document.getElementById('host-code-display');
-            const joinWrap = document.getElementById('join-section-wrap');
-            if (hostWrap) hostWrap.classList.add('hidden');
-            if (hostDisplay) hostDisplay.textContent = '----';
-            if (joinWrap) joinWrap.classList.remove('hidden');
-        }
-
-        function openOnlineModal() {
-            const modal = document.getElementById('online-modal');
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-            setOnlineStatus('');
-        }
-
-        function closeOnlineModal() {
-            const modal = document.getElementById('online-modal');
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-        }
-
-        function wireConnection(connection) {
-            conn = connection;
-            conn.on('open', () => {
-                closeOnlineModal();
-                gameMode = 'online';
-                document.getElementById('btn-mode-online').classList.add('active-mode');
-                document.getElementById('btn-mode-ai').classList.remove('active-mode');
-                document.getElementById('btn-mode-pvp').classList.remove('active-mode');
-                document.getElementById('btn-undo').classList.add('hidden');
-                document.getElementById('btn-new-game').classList.add('hidden');
-                document.getElementById('mode-badge').textContent = `Room ${currentRoomCode}`;
-                setCameraPreset(onlineColor === WHITE ? 'white' : 'black');
-                startNewGame(true);
-            });
-            conn.on('data', (data) => {
-                if (!data || typeof data !== 'object') return;
-                if (data.type === 'move') {
-                    const moves = engine.getLegalMovesForSquare(data.from.r, data.from.c);
-                    const match = moves.find(m => m.to.r === data.to.r && m.to.c === data.to.c);
-                    if (match) {
-                        executeMoveWithAnimation(match, data.promo || 'q', true);
-                    }
-                } else if (data.type === 'new_game') {
-                    startNewGame(true);
-                }
-            });
-            conn.on('close', () => {
-                // If we are the guest and the host disconnected, clear the join code input
-                if (onlineColor === BLACK) {
-                    const joinInput = document.getElementById('join-code-input');
-                    if (joinInput) joinInput.value = '';
-                }
-                conn = null;
-                triggerBoardCrumble();
-                updateHUD();
-            });
-            conn.on('error', () => {
-                setOnlineStatus('Connection error. Please try again.', true);
-            });
-        }
-
-        function hostOnlineRoom() {
-            const PeerCtor = window.Peer || (window.peerjs && window.peerjs.Peer);
-            if (typeof PeerCtor === 'undefined') {
-                setOnlineStatus('PeerJS failed to load. Check your connection or ad-blocker.', true);
-                return;
-            }
-            cleanupOnline();
-            const code = generateRoomCode();
-            currentRoomCode = code;
-            onlineColor = WHITE;
-            resetCopyButton();
-            document.getElementById('join-code-input').value = '';
-            document.getElementById('join-section-wrap').classList.add('hidden');
-            document.getElementById('host-code-display').textContent = code;
-            document.getElementById('host-code-wrap').classList.remove('hidden');
-            setOnlineStatus('Creating room...');
-
-            try {
-                peer = new PeerCtor(PEER_PREFIX + code);
-            } catch (e) {
-                console.error('PeerJS host error:', e);
-                setOnlineStatus(`Could not start PeerJS: ${e && e.message ? e.message : e}`, true);
-                return;
-            }
-
-            peer.on('open', () => {
-                setOnlineStatus('Waiting for your opponent to join...');
-            });
-            peer.on('connection', (incoming) => {
-                if (conn && conn.open) {
-                    incoming.close();
-                    return;
-                }
-                wireConnection(incoming);
-            });
-            peer.on('error', (err) => {
-                if (err.type === 'unavailable-id') {
-                    hostOnlineRoom();
-                } else {
-                    setOnlineStatus(`Network error: ${err.type || 'failed'}`, true);
-                }
-            });
-        }
-
-        function joinOnlineRoom(rawCode) {
-            const code = (rawCode || '').trim().toUpperCase();
-            if (code.length < 3) {
-                setOnlineStatus('Please enter a valid room code.', true);
-                return;
-            }
-            const PeerCtor = window.Peer || (window.peerjs && window.peerjs.Peer);
-            if (typeof PeerCtor === 'undefined') {
-                setOnlineStatus('PeerJS failed to load. Check your connection or ad-blocker.', true);
-                return;
-            }
-            cleanupOnline();
-            currentRoomCode = code;
-            onlineColor = BLACK;
-            setOnlineStatus(`Connecting to ${code}...`);
-
-            try {
-                peer = new PeerCtor();
-            } catch (e) {
-                console.error('PeerJS join error:', e);
-                setOnlineStatus(`Could not start PeerJS: ${e && e.message ? e.message : e}`, true);
-                return;
-            }
-
-            peer.on('open', () => {
-                const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
-                wireConnection(connection);
-            });
-            peer.on('error', (err) => {
-                setOnlineStatus(`Could not join room (${err.type || 'error'}). Check the code.`, true);
-            });
         }
 
         function syncPiecesImmediate() {
@@ -2027,7 +1966,10 @@
 
             panel.classList.remove('check-alert');
 
-            if (gameMode === 'online' && (!conn || !conn.open)) {
+            if (onlineGameOver) {
+                turnLabel.textContent = onlineGameOver.title;
+                subtitle.textContent = onlineGameOver.desc;
+            } else if (gameMode === 'online' && (!conn || !conn.open)) {
                 turnLabel.textContent = 'Opponent Disconnected';
                 subtitle.textContent = 'The board crumbles into the void...';
             } else if (status.state === 'checkmate') {
@@ -2128,7 +2070,7 @@
         }
 
         function handleBoardClick(clientX, clientY) {
-            if (isAnimating || pendingPromo) return;
+            if (isAnimating || pendingPromo || onlineGameOver) return;
             const status = engine.getGameStatus();
             if (status.state !== 'playing') return;
             if (gameMode === 'ai' && engine.turn === BLACK) return;
@@ -2209,7 +2151,7 @@
             }
 
             const result = engine.makeMove(move, promoChoice);
-            lastMoveInfo = { from: move.from, to: move.to };
+            lastMoveInfo = { from: move.from, to: move.to, color: move.piece.color };
 
             SoundFX.playStoneSlide();
 
@@ -2267,6 +2209,7 @@
 
         function startNewGame(fromRemote = false) {
             hideGameOver();
+            hideDrawOfferToast();
             restoreBoard();
             engine.reset();
             selectedSquare = null;
@@ -2274,6 +2217,10 @@
             lastMoveInfo = null;
             isAnimating = false;
             activeMoveAnim = null;
+            onlineGameOver = null;
+            myDrawOfferUsed = false;
+            resetDrawButton();
+            setOnlineActionButtonsVisible(gameMode === 'online' && Boolean(conn && conn.open));
             syncPiecesImmediate();
             refreshHighlights();
             updateHUD();
@@ -2326,25 +2273,260 @@
             }
         });
 
+        function openOnlineModal() {
+            const modal = document.getElementById('online-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.getElementById('online-status').textContent = '';
+        }
+
+        function closeOnlineModal() {
+            const modal = document.getElementById('online-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        function cleanupOnline() {
+            if (conn) {
+                try { conn.close(); } catch (e) {}
+                conn = null;
+            }
+            if (peer) {
+                try { peer.destroy(); } catch (e) {}
+                peer = null;
+            }
+            onlineColor = null;
+            currentRoomCode = '';
+            onlineGameOver = null;
+            myDrawOfferUsed = false;
+            hideDrawOfferToast();
+            setOnlineActionButtonsVisible(false);
+            resetDrawButton();
+            applyPlayerTheme(false);
+            resetCopyButton();
+            const codeWrap = document.getElementById('host-code-wrap');
+            if (codeWrap) codeWrap.classList.add('hidden');
+            const codeDisplay = document.getElementById('host-code-display');
+            if (codeDisplay) codeDisplay.textContent = '----';
+            const joinWrap = document.getElementById('join-section-wrap');
+            if (joinWrap) joinWrap.classList.remove('hidden');
+        }
+
+        function generateRoomCode() {
+            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+            let code = '';
+            for (let i = 0; i < 4; i++) {
+                code += chars.charAt(Math.floor(Math.random() * chars.length));
+            }
+            return code;
+        }
+
+        function hostOnlineRoom() {
+            cleanupOnline();
+            const statusEl = document.getElementById('online-status');
+            if (typeof Peer === 'undefined') {
+                statusEl.textContent = 'PeerJS failed to load. Check your internet connection.';
+                return;
+            }
+            const code = generateRoomCode();
+            currentRoomCode = code;
+            onlineColor = WHITE;
+            statusEl.textContent = 'Creating room...';
+            document.getElementById('join-section-wrap').classList.add('hidden');
+            document.getElementById('join-code-input').value = '';
+            try {
+                peer = new Peer(PEER_PREFIX + code);
+                peer.on('open', () => {
+                    document.getElementById('host-code-display').textContent = code;
+                    document.getElementById('host-code-wrap').classList.remove('hidden');
+                    statusEl.textContent = 'Waiting for opponent to join...';
+                });
+                peer.on('connection', (connection) => {
+                    if (conn && conn.open) {
+                        connection.close();
+                        return;
+                    }
+                    wireConnection(connection);
+                });
+                peer.on('error', (err) => {
+                    statusEl.textContent = `Error: ${err.message || err.type}`;
+                });
+            } catch (err) {
+                statusEl.textContent = `Could not start PeerJS: ${err.message || err}`;
+            }
+        }
+
+        function joinOnlineRoom(rawCode) {
+            const code = (rawCode || '').trim().toUpperCase();
+            const statusEl = document.getElementById('online-status');
+            if (!code) {
+                statusEl.textContent = 'Please enter a room code.';
+                return;
+            }
+            if (code === currentRoomCode) {
+                statusEl.textContent = 'You cannot join your own room.';
+                return;
+            }
+            cleanupOnline();
+            if (typeof Peer === 'undefined') {
+                statusEl.textContent = 'PeerJS failed to load. Check your internet connection.';
+                return;
+            }
+            currentRoomCode = code;
+            onlineColor = BLACK;
+            statusEl.textContent = `Connecting to room ${code}...`;
+            try {
+                peer = new Peer();
+                peer.on('open', () => {
+                    const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
+                    wireConnection(connection);
+                });
+                peer.on('error', (err) => {
+                    statusEl.textContent = `Error: ${err.message || err.type}`;
+                });
+            } catch (err) {
+                statusEl.textContent = `Could not start PeerJS: ${err.message || err}`;
+            }
+        }
+
+        function wireConnection(connection) {
+            conn = connection;
+            conn.on('open', () => {
+                closeOnlineModal();
+                gameMode = 'online';
+                document.getElementById('btn-mode-online').classList.add('active-mode');
+                document.getElementById('btn-mode-ai').classList.remove('active-mode');
+                document.getElementById('btn-mode-pvp').classList.remove('active-mode');
+                document.getElementById('btn-undo').classList.add('hidden');
+                document.getElementById('btn-new-game').classList.add('hidden');
+                document.getElementById('mode-badge').textContent = `Room ${currentRoomCode}`;
+                applyPlayerTheme(onlineColor === BLACK);
+                setOnlineActionButtonsVisible(true);
+                resetDrawButton();
+                setCameraPreset(onlineColor === WHITE ? 'white' : 'black');
+                startNewGame(true);
+            });
+            conn.on('data', (data) => {
+                if (!data || typeof data !== 'object') return;
+                if (data.type === 'move') {
+                    const moves = engine.getLegalMovesForSquare(data.from.r, data.from.c);
+                    const matched = moves.find(m => m.to.r === data.to.r && m.to.c === data.to.c);
+                    if (matched) executeMoveWithAnimation(matched, data.promo || 'q', true);
+                } else if (data.type === 'new_game') {
+                    startNewGame(true);
+                } else if (data.type === 'resign') {
+                    hideDrawOfferToast();
+                    setOnlineActionButtonsVisible(false);
+                    const winner = onlineColor === WHITE ? 'Ivory' : 'Onyx';
+                    onlineGameOver = {
+                        title: 'VICTORY',
+                        desc: `Your opponent resigned. ${winner} wins!`,
+                        icon: onlineColor === WHITE ? '♔' : '♚'
+                    };
+                    updateHUD();
+                    showGameOver(onlineGameOver.title, onlineGameOver.desc, onlineGameOver.icon);
+                } else if (data.type === 'draw_offer') {
+                    const toast = document.getElementById('draw-offer-toast');
+                    if (toast) toast.classList.remove('hidden');
+                    SoundFX.playChime(523.25, 0.28, 0.14);
+                } else if (data.type === 'draw_accept') {
+                    hideDrawOfferToast();
+                    setOnlineActionButtonsVisible(false);
+                    onlineGameOver = {
+                        title: 'DRAW',
+                        desc: 'Your opponent accepted the draw offer.',
+                        icon: '⚖'
+                    };
+                    updateHUD();
+                    showGameOver(onlineGameOver.title, onlineGameOver.desc, onlineGameOver.icon);
+                } else if (data.type === 'draw_decline') {
+                    const subtitle = document.getElementById('status-subtitle');
+                    if (subtitle) subtitle.textContent = 'Draw offer declined';
+                    SoundFX.playChime(293.66, 0.25, 0.12);
+                }
+            });
+            conn.on('close', () => {
+                if (gameMode === 'online' && !onlineGameOver) {
+                    hideDrawOfferToast();
+                    setOnlineActionButtonsVisible(false);
+                    if (onlineColor === BLACK) {
+                        const input = document.getElementById('join-code-input');
+                        if (input) input.value = '';
+                    }
+                    conn = null;
+                    triggerBoardCrumble();
+                    updateHUD();
+                }
+            });
+        }
+
         document.getElementById('btn-copy-code').addEventListener('click', (e) => {
-            const code = document.getElementById('host-code-display').textContent.trim();
-            if (!code || code === '----') return;
-            const tmp = document.createElement('textarea');
-            tmp.value = code;
-            document.body.appendChild(tmp);
-            tmp.select();
-            document.execCommand('copy');
-            document.body.removeChild(tmp);
-            e.currentTarget.textContent = 'Copied!';
+            if (!currentRoomCode) return;
+            const btn = e.currentTarget;
+            const temp = document.createElement('textarea');
+            temp.value = currentRoomCode;
+            document.body.appendChild(temp);
+            temp.select();
+            try { document.execCommand('copy'); } catch (err) {}
+            document.body.removeChild(temp);
+            btn.textContent = 'Copied!';
             if (copyResetTimer) clearTimeout(copyResetTimer);
             copyResetTimer = setTimeout(() => {
-                resetCopyButton();
+                btn.textContent = 'Copy';
+                copyResetTimer = null;
             }, 1500);
         });
 
         document.getElementById('btn-close-online').addEventListener('click', () => {
             closeOnlineModal();
             if (gameMode !== 'online') cleanupOnline();
+        });
+
+        document.getElementById('btn-resign').addEventListener('click', () => {
+            if (gameMode !== 'online' || !conn || !conn.open || onlineGameOver) return;
+            conn.send({ type: 'resign' });
+            hideDrawOfferToast();
+            setOnlineActionButtonsVisible(false);
+            const winner = onlineColor === WHITE ? 'Onyx' : 'Ivory';
+            onlineGameOver = {
+                title: 'RESIGNED',
+                desc: `You resigned the match. ${winner} wins.`,
+                icon: onlineColor === WHITE ? '♚' : '♔'
+            };
+            updateHUD();
+            showGameOver(onlineGameOver.title, onlineGameOver.desc, onlineGameOver.icon);
+        });
+
+        document.getElementById('btn-offer-draw').addEventListener('click', (e) => {
+            if (gameMode !== 'online' || !conn || !conn.open || onlineGameOver || myDrawOfferUsed) return;
+            myDrawOfferUsed = true;
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = 'Draw Sent';
+            btn.classList.add('opacity-50', 'cursor-not-allowed');
+            conn.send({ type: 'draw_offer' });
+            SoundFX.playChime(440, 0.2, 0.1);
+        });
+
+        document.getElementById('btn-accept-draw').addEventListener('click', () => {
+            hideDrawOfferToast();
+            if (gameMode !== 'online' || !conn || !conn.open || onlineGameOver) return;
+            conn.send({ type: 'draw_accept' });
+            setOnlineActionButtonsVisible(false);
+            onlineGameOver = {
+                title: 'DRAW',
+                desc: 'Both players agreed to an honorable draw.',
+                icon: '⚖'
+            };
+            updateHUD();
+            showGameOver(onlineGameOver.title, onlineGameOver.desc, onlineGameOver.icon);
+        });
+
+        document.getElementById('btn-decline-draw').addEventListener('click', () => {
+            hideDrawOfferToast();
+            if (gameMode === 'online' && conn && conn.open) {
+                conn.send({ type: 'draw_decline' });
+            }
         });
 
         document.getElementById('btn-undo').addEventListener('click', () => {
@@ -2389,6 +2571,14 @@
             for (const mesh of pieceMeshes.values()) {
                 if (mesh.userData.badge) mesh.userData.badge.visible = showLabels;
             }
+        });
+
+        // Toggle Chronicle (move history) dropdown
+        document.getElementById('toggle-history').addEventListener('click', () => {
+            const body = document.getElementById('history-body');
+            const chevron = document.getElementById('history-chevron');
+            const isHidden = body.classList.toggle('hidden');
+            chevron.textContent = isHidden ? '▸' : '▾';
         });
 
         document.querySelectorAll('[data-promo]').forEach(btn => {
