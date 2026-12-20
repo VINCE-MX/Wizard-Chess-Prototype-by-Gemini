@@ -2039,6 +2039,7 @@
         let conn = null;
         let onlineColor = null; // WHITE (host) or BLACK (guest)
         let currentRoomCode = '';
+        let lastHostWaitingStatus = '';
         let copyResetTimer = null;
         let onlineGameOver = null; // { title, desc, icon }
         let myDrawOfferUsed = false;
@@ -2445,6 +2446,7 @@
 
             stopRelaySilent();
             currentRoomCode = '';
+            lastHostWaitingStatus = '';
             onlineColor = null;
 
             const hostWrap = document.getElementById('host-code-wrap');
@@ -2534,8 +2536,9 @@
             relaySid = mySid;
             relayTopics = { host: hostUrl, guest: guestUrl };
             const statusEl = document.getElementById('online-status');
+            lastHostWaitingStatus = 'Waiting for opponent (HTTPS relay)...';
             if (statusEl && !relayLocked && !(conn && conn.open)) {
-                statusEl.textContent = 'Waiting for opponent (HTTPS relay)...';
+                statusEl.textContent = lastHostWaitingStatus;
             }
             let activeAdapter = null;
             let es = null;
@@ -2715,8 +2718,9 @@
                             document.getElementById('host-code-wrap').classList.remove('hidden');
                         }
                         const statusEl = document.getElementById('online-status');
+                        lastHostWaitingStatus = `Waiting for opponent (relay: ${connectedNames.join(', ')})...`;
                         if (statusEl && !relayLocked && !(conn && conn.open)) {
-                            statusEl.textContent = `Waiting for opponent (relay: ${connectedNames.join(', ')})...`;
+                            statusEl.textContent = lastHostWaitingStatus;
                         }
                     });
 
@@ -2954,7 +2958,8 @@
                     }
                     document.getElementById('host-code-display').textContent = code;
                     document.getElementById('host-code-wrap').classList.remove('hidden');
-                    statusEl.textContent = 'Waiting for opponent (connecting relays...)';
+                    lastHostWaitingStatus = 'Waiting for opponent (connecting relays...)';
+                    statusEl.textContent = lastHostWaitingStatus;
                     // Listen on all global relays in the background for players behind strict NATs/firewalls
                     startRelayHost(code, attemptId, false);
                 });
@@ -3082,6 +3087,83 @@
             }
         }
 
+        function reopenHostRoom(code) {
+            if (!code || onlineColor !== WHITE) return;
+            clearRelayTimers();
+            clearJoinTimeout();
+            stopRelaySilent();
+            onlineAttemptId += 1;
+            const attemptId = onlineAttemptId;
+            const statusEl = document.getElementById('online-status');
+            lastHostWaitingStatus = 'Waiting for opponent (reconnecting relays...)';
+            if (statusEl) statusEl.textContent = lastHostWaitingStatus;
+
+            const hostDisp = document.getElementById('host-code-display');
+            const hostWrap = document.getElementById('host-code-wrap');
+            if (hostDisp) hostDisp.textContent = code;
+            if (hostWrap) hostWrap.classList.remove('hidden');
+
+            if (typeof Peer === 'undefined') {
+                startRelayHost(code, attemptId, true);
+                return;
+            }
+
+            if (peer && !peer.destroyed) {
+                startRelayHost(code, attemptId, false);
+                return;
+            }
+
+            relayHostStartTimer = setTimeout(() => {
+                if (attemptId === onlineAttemptId && (!conn || !conn.open)) {
+                    startRelayHost(code, attemptId, true);
+                }
+            }, 2500);
+
+            try {
+                peer = new Peer(PEER_PREFIX + code, { config: { iceServers: ICE_SERVERS } });
+                peer.on('open', () => {
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) {
+                        if (peer) {
+                            const p = peer;
+                            peer = null;
+                            try { p.destroy(); } catch (e) {}
+                        }
+                        return;
+                    }
+                    if (relayHostStartTimer) {
+                        clearTimeout(relayHostStartTimer);
+                        relayHostStartTimer = null;
+                    }
+                    lastHostWaitingStatus = 'Waiting for opponent (connecting relays...)';
+                    if (statusEl && !relayLocked && !(conn && conn.open)) {
+                        statusEl.textContent = lastHostWaitingStatus;
+                    }
+                    startRelayHost(code, attemptId, false);
+                });
+                peer.on('connection', (connection) => {
+                    if (conn && conn.open) {
+                        try { connection.close(); } catch (e) {}
+                        return;
+                    }
+                    wireConnection(connection);
+                });
+                peer.on('error', () => {
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
+                    if (relayHostStartTimer) {
+                        clearTimeout(relayHostStartTimer);
+                        relayHostStartTimer = null;
+                    }
+                    startRelayHost(code, attemptId, true);
+                });
+            } catch (err) {
+                if (relayHostStartTimer) {
+                    clearTimeout(relayHostStartTimer);
+                    relayHostStartTimer = null;
+                }
+                startRelayHost(code, attemptId, true);
+            }
+        }
+
         function wireConnection(connection, onPreOpenFailure = null) {
             if (!connection.isRelay) {
                 pendingPeerConn = connection;
@@ -3171,12 +3253,12 @@
                     if (onlineColor === BLACK) {
                         const input = document.getElementById('join-code-input');
                         if (input) input.value = '';
-                    } else if (onlineColor === WHITE && currentRoomCode) {
-                        const statusEl = document.getElementById('online-status');
-                        if (statusEl) statusEl.textContent = 'Waiting for opponent...';
                     }
                     conn = null;
                     if (connection.isRelay) stopRelaySilent();
+                    if (onlineColor === WHITE && currentRoomCode) {
+                        reopenHostRoom(currentRoomCode);
+                    }
                     updatePlayAgainButtons(true);
                     showDisconnectBanner();
                     if (gameEnded) {
@@ -3682,7 +3764,7 @@
             const statusEl = document.getElementById('online-status');
             if (statusEl) {
                 if (onlineColor === WHITE && currentRoomCode && (!conn || !conn.open)) {
-                    statusEl.textContent = 'Waiting for opponent...';
+                    statusEl.textContent = lastHostWaitingStatus || 'Waiting for opponent...';
                 } else if (!currentRoomCode) {
                     statusEl.textContent = '';
                 }
