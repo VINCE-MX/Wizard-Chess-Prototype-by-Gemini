@@ -2564,9 +2564,11 @@
         }
 
         function startHttpsGuest(code, attemptId) {
-            if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
+            if (attemptId !== onlineAttemptId || (conn && conn.open) || httpsEventSource) return;
             const statusEl = document.getElementById('online-status');
             if (statusEl) statusEl.textContent = `Trying HTTPS relay (port 443) for room ${code}...`;
+            clearRelayTimers();
+            closePoolExcept(null);
             const hostUrl = `${HTTPS_RELAY_BASE}${code}-h`;
             const guestUrl = `${HTTPS_RELAY_BASE}${code}-g`;
             const mySid = createSessionId('guest');
@@ -2716,6 +2718,10 @@
                             relayRemoteSid = msg.from;
                             // Close all other idle relay sockets and PeerJS now that this broker matched
                             closePoolExcept(client);
+                            if (httpsEventSource) {
+                                try { httpsEventSource.close(); } catch (e) {}
+                                httpsEventSource = null;
+                            }
                             if (pendingPeerConn) {
                                 const pc = pendingPeerConn;
                                 pendingPeerConn = null;
@@ -2747,6 +2753,8 @@
                     }
                 }
             );
+            // Also listen on the HTTPS (port 443) relay in parallel so cross-network guests always reach the room
+            startHttpsHost(code, attemptId);
         }
 
         function startRelayGuest(code, attemptId, mqttWaitCount = 0) {
@@ -2783,20 +2791,10 @@
                 clearJoinTimeout();
                 joinTimeoutTimer = setTimeout(() => {
                     if (!matched && attemptId === onlineAttemptId) {
-                        const relayList = reachedBrokers.join(', ');
-                        const msg = reachedBrokers.length === 0
-                            ? (peerSignaled
-                                ? 'Direct link blocked and no relay server could be reached.'
-                                : 'Could not reach any online relay server. Check firewall/internet.')
-                            : (peerSawUnavailable
-                                ? `Room ${code} does not exist or was deleted.`
-                                : (peerSignaled
-                                    ? `Found room ${code}, direct link blocked, and no relay reply on ${relayList}. Make sure the host tab is updated and open.`
-                                    : `Room ${code} did not respond on ${relayList}.`));
-                        cleanupOnline({ notifyClosed: false, notifyBye: false });
-                        if (statusEl) statusEl.textContent = msg;
+                        // Fall back to HTTPS (port 443) relay if MQTT brokers didn't reply in time
+                        startHttpsGuest(code, attemptId);
                     }
-                }, 10000);
+                }, 6500);
             };
 
             connectAllMqttBrokers(
