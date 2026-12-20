@@ -3171,6 +3171,9 @@
                     if (onlineColor === BLACK) {
                         const input = document.getElementById('join-code-input');
                         if (input) input.value = '';
+                    } else if (onlineColor === WHITE && currentRoomCode) {
+                        const statusEl = document.getElementById('online-status');
+                        if (statusEl) statusEl.textContent = 'Waiting for opponent...';
                     }
                     conn = null;
                     if (connection.isRelay) stopRelaySilent();
