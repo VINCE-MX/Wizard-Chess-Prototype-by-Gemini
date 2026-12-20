@@ -200,11 +200,13 @@
             background-color: rgba(30, 74, 130, 0.28) !important;
         }
         body.onyx-theme #btn-resign,
-        body.onyx-theme #btn-delete-room {
+        body.onyx-theme #btn-delete-room,
+        body.onyx-theme #btn-new-game {
             border-color: rgba(239, 68, 68, 0.5);
         }
         body.onyx-theme #btn-resign:hover,
-        body.onyx-theme #btn-delete-room:hover {
+        body.onyx-theme #btn-delete-room:hover,
+        body.onyx-theme #btn-new-game:hover {
             border-color: rgba(248, 113, 113, 0.95);
         }
 
@@ -310,7 +312,7 @@
             <button id="btn-undo" class="gothic-btn text-[11px] px-2.5 py-1.5 rounded-lg" title="Undo last move">
                 Undo
             </button>
-            <button id="btn-new-game" class="gothic-btn text-[11px] px-2.5 py-1.5 rounded-lg" title="Reset the match">
+            <button id="btn-new-game" class="gothic-btn text-[11px] px-2.5 py-1.5 rounded-lg border-red-500/50 text-red-200 hover:border-red-400" title="Reset the match">
                 Reset
             </button>
             <button id="btn-audio" class="gothic-btn text-[11px] px-2 py-1.5 rounded-lg" title="Toggle Web Audio Sound">
@@ -1083,33 +1085,58 @@
                 if (move.castle === 'K') notation = 'O-O';
                 else if (move.castle === 'Q') notation = 'O-O-O';
                 else {
-                    const pChar = move.piece.type === 'p' ? '' : move.piece.type.toUpperCase();
-                    const capChar = move.capture ? 'x' : '';
-                    const filePrefix = (move.piece.type === 'p' && move.capture) ? files[move.from.c] : '';
-                    notation = `${pChar}${filePrefix}${capChar}${files[move.to.c]}${8 - move.to.r}`;
+                    if (move.piece.type !== 'p') notation += move.piece.type.toUpperCase();
+                    else if (move.capture) notation += files[move.from.c];
+                    if (move.capture) notation += 'x';
+                    notation += `${files[move.to.c]}${8 - move.to.r}`;
                     if (move.promotion) notation += `=${(promoChoice || 'q').toUpperCase()}`;
                 }
                 const status = this.getGameStatus();
                 if (status.state === 'checkmate') notation += '#';
                 else if (status.inCheck) notation += '+';
                 this.moveNotations.push(notation);
-                return { placedPiece: snap.placedPiece, status };
+                return { snap, status };
             }
 
             undo() {
-                if (this.history.length === 0) return false;
+                if (this.history.length === 0) return null;
                 const snap = this.history.pop();
                 if (snap.posKey) {
-                    const count = this.positionCounts.get(snap.posKey) || 0;
-                    if (count <= 1) this.positionCounts.delete(snap.posKey);
-                    else this.positionCounts.set(snap.posKey, count - 1);
+                    const count = (this.positionCounts.get(snap.posKey) || 1) - 1;
+                    if (count <= 0) this.positionCounts.delete(snap.posKey);
+                    else this.positionCounts.set(snap.posKey, count);
                 }
-                this._undoRaw(snap);
+                this.moveNotations.pop();
                 if (snap.move.capture) {
                     this.captured[snap.move.capture.color].pop();
                 }
-                this.moveNotations.pop();
-                return true;
+                this._undoRaw(snap);
+                return snap;
+            }
+
+            isInsufficientMaterial() {
+                const whitePieces = [];
+                const blackPieces = [];
+                for (let r = 0; r < 8; r++) {
+                    for (let c = 0; c < 8; c++) {
+                        const p = this.board[r][c];
+                        if (!p || p.type === 'k') continue;
+                        const entry = { type: p.type, color: (r + c) % 2 };
+                        if (p.color === WHITE) whitePieces.push(entry);
+                        else blackPieces.push(entry);
+                    }
+                }
+                const allPieces = [...whitePieces, ...blackPieces];
+                // King vs King
+                if (allPieces.length === 0) return true;
+                // King + Knight vs King
+                if (allPieces.length === 1 && allPieces[0].type === 'n') return true;
+                // Any number of bishops (on either or both sides) if all share the same square color
+                if (allPieces.every(p => p.type === 'b')) {
+                    const firstColor = allPieces[0].color;
+                    if (allPieces.every(p => p.color === firstColor)) return true;
+                }
+                return false;
             }
 
             getGameStatus() {
@@ -1120,6 +1147,9 @@
                         return { state: 'checkmate', inCheck: true, winner: this.turn === WHITE ? BLACK : WHITE };
                     }
                     return { state: 'stalemate', inCheck: false, winner: null };
+                }
+                if (this.isInsufficientMaterial()) {
+                    return { state: 'draw', reason: 'insufficient', inCheck, winner: null };
                 }
                 if (this.halfMoveClock >= 150) {
                     return { state: 'draw', reason: '75-move', inCheck, winner: null };
@@ -3259,6 +3289,9 @@
                 if (status.reason === '75-move') {
                     if (turnLabel) turnLabel.textContent = 'Draw (75-Move Rule)';
                     if (subtitle) subtitle.textContent = '75 moves without pawn move or capture';
+                } else if (status.reason === 'insufficient') {
+                    if (turnLabel) turnLabel.textContent = 'Draw (Insufficient Material)';
+                    if (subtitle) subtitle.textContent = 'Neither side has enough pieces to checkmate';
                 } else {
                     if (turnLabel) turnLabel.textContent = 'Draw (Repetition)';
                     if (subtitle) subtitle.textContent = 'Threefold repetition reached';
@@ -3455,7 +3488,9 @@
                 setOnlineActionButtonsVisible(false);
                 const desc = status.reason === '75-move'
                     ? '75 moves passed without a pawn move or capture.'
-                    : 'The same position was reached three times (Threefold Repetition).';
+                    : status.reason === 'insufficient'
+                        ? 'Insufficient material remains to force checkmate.'
+                        : 'The same position was reached three times (Threefold Repetition).';
                 showGameOver('DRAW', desc, '⚖');
                 return;
             }
@@ -3677,6 +3712,8 @@
 
         document.getElementById('btn-close-online').addEventListener('click', () => {
             closeOnlineModal();
+            const statusEl = document.getElementById('online-status');
+            if (statusEl) statusEl.textContent = '';
             if (gameMode !== 'online') cleanupOnline();
         });
 
