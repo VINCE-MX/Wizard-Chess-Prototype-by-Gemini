@@ -204,6 +204,38 @@
         body.onyx-theme #btn-resign:hover {
             border-color: rgba(248, 113, 113, 0.95);
         }
+
+        /* iPhone-style zoom-in / zoom-out disconnect notification banner */
+        @keyframes bannerZoomIn {
+            0% {
+                opacity: 0;
+                transform: translate(-50%, -18px) scale(0.55);
+            }
+            65% {
+                opacity: 1;
+                transform: translate(-50%, 2px) scale(1.04);
+            }
+            100% {
+                opacity: 1;
+                transform: translate(-50%, 0) scale(1);
+            }
+        }
+        @keyframes bannerZoomOut {
+            0% {
+                opacity: 1;
+                transform: translate(-50%, 0) scale(1);
+            }
+            100% {
+                opacity: 0;
+                transform: translate(-50%, -16px) scale(0.55);
+            }
+        }
+        #disconnect-banner.banner-in {
+            animation: bannerZoomIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
+        #disconnect-banner.banner-out {
+            animation: bannerZoomOut 0.28s cubic-bezier(0.4, 0, 1, 1) forwards;
+        }
     </style>
 </head>
 <body>
@@ -377,7 +409,7 @@
         </div>
     </div>
 
-    <!-- Opponent Disconnected Notification Banner (shown for 5s after game ends) -->
+    <!-- Opponent Disconnected Notification Banner (shown for 5s with zoom-in/out) -->
     <div id="disconnect-banner" class="fixed top-4 left-1/2 -translate-x-1/2 z-40 hidden pointer-events-none">
         <div class="rounded-xl px-5 py-2.5 bg-red-950/90 border border-red-500/80 shadow-[0_0_24px_rgba(239,68,68,0.45)] backdrop-blur-md">
             <span class="font-gothic text-xs sm:text-sm font-semibold tracking-wider text-red-200">
@@ -1964,11 +1996,56 @@
         let myDrawOfferUsed = false;
         let joinTimeoutTimer = null;
         let disconnectBannerTimer = null;
+        let disconnectBannerHideTimer = null;
 
         function clearJoinTimeout() {
             if (joinTimeoutTimer) {
                 clearTimeout(joinTimeoutTimer);
                 joinTimeoutTimer = null;
+            }
+        }
+
+        function showDisconnectBanner() {
+            const banner = document.getElementById('disconnect-banner');
+            if (!banner) return;
+            if (disconnectBannerTimer) {
+                clearTimeout(disconnectBannerTimer);
+                disconnectBannerTimer = null;
+            }
+            if (disconnectBannerHideTimer) {
+                clearTimeout(disconnectBannerHideTimer);
+                disconnectBannerHideTimer = null;
+            }
+            banner.classList.remove('hidden', 'banner-out', 'banner-in');
+            // Force reflow so re-triggering replays the zoom-in animation cleanly
+            void banner.offsetWidth;
+            banner.classList.add('banner-in');
+
+            disconnectBannerTimer = setTimeout(() => {
+                banner.classList.remove('banner-in');
+                banner.classList.add('banner-out');
+                disconnectBannerTimer = null;
+                disconnectBannerHideTimer = setTimeout(() => {
+                    banner.classList.add('hidden');
+                    banner.classList.remove('banner-out');
+                    disconnectBannerHideTimer = null;
+                }, 280);
+            }, 5000);
+        }
+
+        function hideDisconnectBanner() {
+            if (disconnectBannerTimer) {
+                clearTimeout(disconnectBannerTimer);
+                disconnectBannerTimer = null;
+            }
+            if (disconnectBannerHideTimer) {
+                clearTimeout(disconnectBannerHideTimer);
+                disconnectBannerHideTimer = null;
+            }
+            const banner = document.getElementById('disconnect-banner');
+            if (banner) {
+                banner.classList.add('hidden');
+                banner.classList.remove('banner-in', 'banner-out');
             }
         }
 
@@ -2628,9 +2705,9 @@
                     }
                     conn = null;
                     updatePlayAgainButtons(true);
+                    showDisconnectBanner();
                     if (gameEnded) {
                         SoundFX.playDisconnectAlert();
-                        showDisconnectBanner();
                     } else {
                         triggerBoardCrumble();
                     }
