@@ -277,13 +277,13 @@
         <!-- Captured Pieces Panel -->
         <div class="gothic-panel rounded-xl px-3 py-2 flex flex-col gap-1.5 text-xs">
             <div class="flex items-center justify-between gap-2">
-                <span class="font-gothic text-[10px] tracking-wider uppercase text-stone-300/80 whitespace-nowrap">Fallen Ivory <span id="adv-black" class="text-sky-300 font-bold"></span></span>
-                <div id="captured-white" class="flex flex-wrap gap-0.5 justify-end min-h-[22px] text-stone-100"></div>
+                <span class="font-gothic text-[10px] tracking-wider uppercase text-amber-300/80 whitespace-nowrap">Fallen Onyx <span id="adv-white" class="text-amber-200 font-bold"></span></span>
+                <div id="captured-black" class="flex flex-wrap gap-0.5 justify-end min-h-[22px] text-amber-300"></div>
             </div>
             <div class="border-t border-amber-500/15"></div>
             <div class="flex items-center justify-between gap-2">
-                <span class="font-gothic text-[10px] tracking-wider uppercase text-amber-300/80 whitespace-nowrap">Fallen Onyx <span id="adv-white" class="text-amber-200 font-bold"></span></span>
-                <div id="captured-black" class="flex flex-wrap gap-0.5 justify-end min-h-[22px] text-amber-300"></div>
+                <span class="font-gothic text-[10px] tracking-wider uppercase text-stone-300/80 whitespace-nowrap">Fallen Ivory <span id="adv-black" class="text-sky-300 font-bold"></span></span>
+                <div id="captured-white" class="flex flex-wrap gap-0.5 justify-end min-h-[22px] text-stone-100"></div>
             </div>
         </div>
     </div>
@@ -1234,10 +1234,10 @@
         scene.background = new THREE.Color(0x09070c);
         scene.fog = new THREE.FogExp2(0x09070c, 0.032);
 
-        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+        const camera = new THREE.PerspectiveCamera(45, Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight), 0.1, 100);
         const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight));
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         container.appendChild(renderer.domElement);
@@ -4163,6 +4163,11 @@
 
         function bootGame() {
             try {
+                const w = Math.max(1, window.innerWidth);
+                const h = Math.max(1, window.innerHeight);
+                camera.aspect = w / h;
+                camera.updateProjectionMatrix();
+                renderer.setSize(w, h);
                 syncPiecesImmediate();
                 refreshHighlights();
                 updateHUD();
