@@ -7,6 +7,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <script src="https://unpkg.com/mqtt@5.15.0/dist/mqtt.min.js" async></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700;900&family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
@@ -1987,9 +1988,21 @@
         const raycaster = new THREE.Raycaster();
         const pointerNDC = new THREE.Vector2();
 
-        // Online Multiplayer (PeerJS / WebRTC) State
+        // Online Multiplayer (PeerJS Direct P2P + Global MQTT-WSS Relay Fallback)
         const PEER_PREFIX = 'WIZCHESS-2026-';
+        const ICE_SERVERS = [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' }
+        ];
+        const RELAY_PREFIX = 'wizard-chess-3d-v1-a8f3/';
+        const RELAY_BROKERS = [
+            'wss://broker.emqx.io:8084/mqtt',
+            'wss://broker.hivemq.com:8884/mqtt'
+        ];
         let peer = null;
+        let pendingPeerConn = null;
         let conn = null;
         let onlineColor = null; // WHITE (host) or BLACK (guest)
         let currentRoomCode = '';
@@ -1997,6 +2010,16 @@
         let onlineGameOver = null; // { title, desc, icon }
         let myDrawOfferUsed = false;
         let joinTimeoutTimer = null;
+        let relayFallbackTimer = null;
+        let relayHelloTimer = null;
+        let relayHostStartTimer = null;
+        let relayClient = null;
+        let relayTopics = null;
+        let relaySid = '';
+        let relayRemoteSid = '';
+        let onlineAttemptId = 0;
+        let peerSignaled = false;
+        let peerSawUnavailable = false;
         let disconnectBannerTimer = null;
         let disconnectBannerHideTimer = null;
 
@@ -2005,6 +2028,181 @@
                 clearTimeout(joinTimeoutTimer);
                 joinTimeoutTimer = null;
             }
+        }
+
+        function clearRelayTimers() {
+            if (relayFallbackTimer) {
+                clearTimeout(relayFallbackTimer);
+                relayFallbackTimer = null;
+            }
+            if (relayHelloTimer) {
+                clearInterval(relayHelloTimer);
+                relayHelloTimer = null;
+            }
+            if (relayHostStartTimer) {
+                clearTimeout(relayHostStartTimer);
+                relayHostStartTimer = null;
+            }
+        }
+
+        function decodeMqttPayload(payload) {
+            if (typeof payload === 'string') return payload;
+            if (payload instanceof Uint8Array) {
+                try {
+                    return new TextDecoder().decode(payload);
+                } catch (e) {
+                    return '';
+                }
+            }
+            return payload && typeof payload.toString === 'function' ? payload.toString() : '';
+        }
+
+        function createSessionId(prefix) {
+            return `${prefix}_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+        }
+
+        function getRelayTopics(code) {
+            const base = RELAY_PREFIX + code;
+            return {
+                host: `${base}/to-host`,
+                guest: `${base}/to-guest`
+            };
+        }
+
+        function stopRelaySilent() {
+            const oldClient = relayClient;
+            relayClient = null;
+            relayTopics = null;
+            relaySid = '';
+            relayRemoteSid = '';
+            if (oldClient) {
+                try { oldClient.end(true); } catch (e) {}
+            }
+        }
+
+        function createRelayAdapter(client, sendTopic, mySid, remoteSid) {
+            const handlers = { open: [], data: [], close: [], error: [] };
+            let seqCounter = 0;
+            const seenSeqs = new Set();
+            let adapterClosed = false;
+
+            return {
+                open: false,
+                isRelay: true,
+                on(event, fn) {
+                    if (handlers[event]) handlers[event].push(fn);
+                },
+                send(data) {
+                    if (!this.open || adapterClosed) return;
+                    seqCounter += 1;
+                    try {
+                        client.publish(sendTopic, JSON.stringify({
+                            __wc_data: data,
+                            from: mySid,
+                            to: remoteSid,
+                            seq: seqCounter
+                        }), { qos: 1 });
+                    } catch (e) {}
+                },
+                close() {
+                    if (adapterClosed) return;
+                    adapterClosed = true;
+                    this.open = false;
+                    try {
+                        client.publish(sendTopic, JSON.stringify({
+                            __wc_ctrl: 'bye',
+                            from: mySid,
+                            to: remoteSid
+                        }), { qos: 1 }, () => {
+                            try { client.end(true); } catch (e) {}
+                        });
+                    } catch (e) {
+                        try { client.end(true); } catch (e) {}
+                    }
+                    setTimeout(() => {
+                        try { client.end(true); } catch (e) {}
+                    }, 250);
+                },
+                _emitOpen() {
+                    if (adapterClosed) return;
+                    this.open = true;
+                    for (const fn of handlers.open) fn();
+                },
+                _emitData(msg) {
+                    if (adapterClosed) return;
+                    if (typeof msg.seq === 'number') {
+                        if (seenSeqs.has(msg.seq)) return;
+                        seenSeqs.add(msg.seq);
+                        if (seenSeqs.size > 400) {
+                            const oldest = seenSeqs.values().next().value;
+                            seenSeqs.delete(oldest);
+                        }
+                    }
+                    for (const fn of handlers.data) fn(msg.__wc_data);
+                },
+                _emitClose() {
+                    if (adapterClosed) return;
+                    adapterClosed = true;
+                    this.open = false;
+                    for (const fn of handlers.close) fn();
+                }
+            };
+        }
+
+        function connectMqttBroker(options, attemptId, onConnected, onAllFailed, brokerIndex = 0) {
+            if (attemptId !== onlineAttemptId) return;
+            if (typeof mqtt === 'undefined' || brokerIndex >= RELAY_BROKERS.length) {
+                if (onAllFailed) onAllFailed();
+                return;
+            }
+            const url = RELAY_BROKERS[brokerIndex];
+            let settled = false;
+            let client = null;
+            let timeoutId = null;
+
+            const tryNext = () => {
+                if (settled) return;
+                settled = true;
+                if (timeoutId) clearTimeout(timeoutId);
+                if (client) {
+                    try { client.end(true); } catch (e) {}
+                }
+                if (attemptId === onlineAttemptId) {
+                    connectMqttBroker(options, attemptId, onConnected, onAllFailed, brokerIndex + 1);
+                }
+            };
+
+            try {
+                client = mqtt.connect(url, {
+                    ...options,
+                    reconnectPeriod: 2000,
+                    connectTimeout: 4500,
+                    keepalive: 15,
+                    clean: true
+                });
+            } catch (e) {
+                tryNext();
+                return;
+            }
+
+            timeoutId = setTimeout(() => {
+                if (!settled) tryNext();
+            }, 4800);
+
+            client.once('connect', () => {
+                if (settled) return;
+                settled = true;
+                if (timeoutId) clearTimeout(timeoutId);
+                if (attemptId !== onlineAttemptId) {
+                    try { client.end(true); } catch (e) {}
+                    return;
+                }
+                onConnected(client, url);
+            });
+
+            client.on('error', () => {
+                if (!settled) tryNext();
+            });
         }
 
         function showDisconnectBanner() {
@@ -2123,399 +2321,79 @@
             const checkKing = status.inCheck ? engine.findKing(engine.turn) : null;
             renderHighlights(selectedSquare, legalMovesForSelected, lastMoveInfo, checkKing);
         }
-
-        function updateHUD() {
-            const status = engine.getGameStatus();
-            const isWhite = engine.turn === WHITE;
-            const turnOrb = document.getElementById('turn-orb');
-            const turnLabel = document.getElementById('turn-label');
-            const subtitle = document.getElementById('status-subtitle');
-            const panel = document.getElementById('status-panel');
-
-            if (gameMode === 'pvp') {
-                applyPlayerTheme(!isWhite);
-            } else if (gameMode === 'online') {
-                applyPlayerTheme(onlineColor === BLACK);
-            } else {
-                applyPlayerTheme(false);
-            }
-
-            turnOrb.className = isWhite
-                ? 'w-4 h-4 rounded-full border-2 border-amber-300 shadow-[0_0_12px_rgba(245,220,160,0.9)] bg-stone-100 transition-all duration-300'
-                : 'w-4 h-4 rounded-full border-2 border-sky-300 shadow-[0_0_12px_rgba(124,184,255,0.9)] bg-slate-900 transition-all duration-300';
-
-            panel.classList.remove('check-alert');
-
-            if (onlineGameOver) {
-                turnLabel.textContent = onlineGameOver.title;
-                subtitle.textContent = onlineGameOver.desc;
-                updatePlayAgainButtons(true);
-            } else if (gameMode === 'online' && (!conn || !conn.open) && status.state === 'playing') {
-                turnLabel.textContent = 'Opponent Disconnected';
-                subtitle.textContent = 'The board crumbles into the void...';
-                updatePlayAgainButtons(true);
-            } else if (status.state === 'checkmate') {
-                const winner = status.winner === WHITE ? 'Ivory' : 'Onyx';
-                turnLabel.textContent = `Checkmate — ${winner} Wins`;
-                subtitle.textContent = 'The battle is concluded.';
-                hideDrawOfferToast();
-                setOnlineActionButtonsVisible(false);
-                updatePlayAgainButtons(true);
-                showGameOver('CHECKMATE', `${winner} claims dominion over the Great Hall.`, status.winner === WHITE ? '♔' : '♚');
-            } else if (status.state === 'stalemate') {
-                turnLabel.textContent = 'Stalemate — Draw';
-                subtitle.textContent = 'Neither monarch can prevail.';
-                hideDrawOfferToast();
-                setOnlineActionButtonsVisible(false);
-                updatePlayAgainButtons(true);
-                showGameOver('STALEMATE', 'The hall falls silent in an honorable draw.', '⚖');
-            } else if (status.state === 'draw') {
-                const isRep = status.reason === 'repetition';
-                const label = isRep ? 'Draw — Repetition' : 'Draw — 75-Move Rule';
-                const desc = isRep
-                    ? 'The same position occurred three times. The match ends in a draw.'
-                    : '75 moves passed without a pawn move or capture. The match ends in a draw.';
-                turnLabel.textContent = label;
-                subtitle.textContent = 'Automatic draw declared.';
-                hideDrawOfferToast();
-                setOnlineActionButtonsVisible(false);
-                updatePlayAgainButtons(true);
-                showGameOver('DRAW', desc, '⚖');
-            } else if (status.inCheck) {
-                turnLabel.textContent = isWhite ? "Ivory in CHECK!" : "Onyx in CHECK!";
-                subtitle.textContent = 'Protect your monarch at once!';
-                panel.classList.add('check-alert');
-                updatePlayAgainButtons(false);
-            } else if (gameMode === 'online') {
-                const myTurn = engine.turn === onlineColor;
-                turnLabel.textContent = myTurn ? 'Your Turn' : "Opponent's Turn";
-                subtitle.textContent = myTurn
-                    ? (selectedSquare ? 'Choose a glowing destination' : 'Select a piece to command')
-                    : 'Waiting for opponent...';
-                updatePlayAgainButtons(false);
-            } else {
-                turnLabel.textContent = isWhite ? "Ivory's Turn" : (gameMode === 'ai' ? "Onyx (AI) Thinking..." : "Onyx's Turn");
-                subtitle.textContent = selectedSquare ? 'Choose a glowing destination' : 'Select a piece to command';
-                updatePlayAgainButtons(false);
-            }
-
-            // Sort fallen pieces: pawns -> bishops -> knights -> rooks -> queens
-            const sortOrder = { p: 0, b: 1, n: 2, r: 3, q: 4 };
-            const sortCaptured = (arr) => [...arr].sort((a, b) => (sortOrder[a] ?? 9) - (sortOrder[b] ?? 9));
-
-            const capB = document.getElementById('captured-black');
-            const capW = document.getElementById('captured-white');
-            capB.innerHTML = sortCaptured(engine.captured.b).map(t => `<span class="captured-glyph">${PIECE_GLYPHS.b[t]}</span>`).join('');
-            capW.innerHTML = sortCaptured(engine.captured.w).map(t => `<span class="captured-glyph">${PIECE_GLYPHS.w[t]}</span>`).join('');
-
-            // Calculate total material currently on the board (handles promotions automatically)
-            const matValues = { k: 0, p: 1, b: 3, n: 3, r: 5, q: 9 };
-            let whiteMat = 0;
-            let blackMat = 0;
-            for (let r = 0; r < 8; r++) {
-                for (let c = 0; c < 8; c++) {
-                    const p = engine.board[r][c];
-                    if (!p) continue;
-                    const v = matValues[p.type] || 0;
-                    if (p.color === WHITE) whiteMat += v;
-                    else blackMat += v;
-                }
-            }
-            const matDiff = Math.abs(whiteMat - blackMat);
-            const advW = document.getElementById('adv-white');
-            const advB = document.getElementById('adv-black');
-            if (advW && advB) {
-                if (whiteMat > blackMat) {
-                    advW.textContent = `(+${matDiff})`;
-                    advB.textContent = '';
-                } else if (blackMat > whiteMat) {
-                    advW.textContent = '';
-                    advB.textContent = `(+${matDiff})`;
-                } else {
-                    advW.textContent = '';
-                    advB.textContent = '';
-                }
-            }
-
-            const histEl = document.getElementById('history-body');
-            if (engine.moveNotations.length === 0) {
-                histEl.innerHTML = `<div class="text-amber-200/50 italic text-center py-2">No moves yet...</div>`;
-            } else {
-                let html = '';
-                for (let i = 0; i < engine.moveNotations.length; i += 2) {
-                    const num = Math.floor(i / 2) + 1;
-                    const wMove = engine.moveNotations[i] || '';
-                    const bMove = engine.moveNotations[i + 1] || '';
-                    html += `<div class="grid grid-cols-12 text-amber-100/90 border-b border-amber-500/10 pb-0.5">
-                        <span class="col-span-2 text-amber-400/70">${num}.</span>
-                        <span class="col-span-5 font-semibold">${wMove}</span>
-                        <span class="col-span-5 text-sky-200/85">${bMove}</span>
-                    </div>`;
-                }
-                histEl.innerHTML = html;
-                histEl.scrollTop = histEl.scrollHeight;
-            }
-        }
-
-        function showGameOver(title, desc, icon) {
-            document.getElementById('gameover-title').textContent = title;
-            document.getElementById('gameover-desc').textContent = desc;
-            document.getElementById('gameover-icon').textContent = icon;
-            updatePlayAgainButtons(true);
-            const modal = document.getElementById('gameover-modal');
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-        }
-
-        function hideGameOver() {
-            const modal = document.getElementById('gameover-modal');
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-        }
-
-        function handleBoardClick(clientX, clientY) {
-            if (isAnimating || pendingPromo || onlineGameOver) return;
-            const status = engine.getGameStatus();
-            if (status.state !== 'playing') return;
-            if (gameMode === 'ai' && engine.turn === BLACK) return;
-            if (gameMode === 'online' && (!conn || !conn.open || engine.turn !== onlineColor)) return;
-
-            pointerNDC.x = (clientX / window.innerWidth) * 2 - 1;
-            pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
-            raycaster.setFromCamera(pointerNDC, camera);
-
-            const hits = raycaster.intersectObjects(tileMeshes, false);
-            if (hits.length === 0) return;
-
-            const { r, c } = hits[0].object.userData;
-
-            if (selectedSquare) {
-                const chosen = legalMovesForSelected.find(m => m.to.r === r && m.to.c === c);
-                if (chosen) {
-                    if (chosen.promotion) {
-                        pendingPromo = chosen;
-                        const pm = document.getElementById('promo-modal');
-                        pm.classList.remove('hidden');
-                        pm.classList.add('flex');
-                        SoundFX.playChime(659.25, 0.35, 0.14);
-                        return;
-                    }
-                    executeMoveWithAnimation(chosen);
-                    return;
-                }
-            }
-
-            const clickedPiece = engine.board[r][c];
-            if (clickedPiece && clickedPiece.color === engine.turn) {
-                selectedSquare = { r, c };
-                legalMovesForSelected = engine.getLegalMovesForSquare(r, c);
-                SoundFX.playChime(440, 0.16, 0.08);
-            } else {
-                selectedSquare = null;
-                legalMovesForSelected = [];
-            }
-            refreshHighlights();
-            updateHUD();
-        }
-
-        function executeMoveWithAnimation(move, promoChoice = null, fromRemote = false) {
-            isAnimating = true;
-            selectedSquare = null;
-            legalMovesForSelected = [];
-            clearHighlights();
-
-            if (gameMode === 'online' && !fromRemote && conn && conn.open) {
-                conn.send({
-                    type: 'move',
-                    from: { r: move.from.r, c: move.from.c },
-                    to: { r: move.to.r, c: move.to.c },
-                    promo: promoChoice || 'q'
-                });
-            }
-
-            const attackerMesh = pieceMeshes.get(move.piece.id);
-            const victimPiece = move.capture || null;
-            const victimMesh = victimPiece ? pieceMeshes.get(victimPiece.id) : null;
-            const fromPos = boardToWorld(move.from.r, move.from.c);
-            const toPos = boardToWorld(move.to.r, move.to.c);
-
-            // Capture rook info before engine mutates the board so we can animate castling cleanly
-            let rookMesh = null;
-            let rookFromPos = null;
-            let rookToPos = null;
-            if (move.castle) {
-                const rookCol = move.castle === 'K' ? 7 : 0;
-                const rookDestCol = move.castle === 'K' ? 5 : 3;
-                const rookPiece = engine.board[move.from.r][rookCol];
-                if (rookPiece) {
-                    rookMesh = pieceMeshes.get(rookPiece.id);
-                    rookFromPos = boardToWorld(move.from.r, rookCol);
-                    rookToPos = boardToWorld(move.from.r, rookDestCol);
-                }
-            }
-
-            const result = engine.makeMove(move, promoChoice);
-            lastMoveInfo = { from: move.from, to: move.to, color: move.piece.color };
-
-            SoundFX.playStoneSlide();
-
-            activeMoveAnim = {
-                attackerMesh,
-                victimMesh,
-                victimColor: victimPiece ? victimPiece.color : null,
-                victimPos: victimPiece ? boardToWorld(move.enPassant ? move.epCapturePos.r : move.to.r, move.enPassant ? move.epCapturePos.c : move.to.c) : null,
-                fromPos,
-                toPos,
-                rookMesh,
-                rookFromPos,
-                rookToPos,
-                t: 0,
-                duration: move.castle ? 0.85 : (victimPiece ? 0.62 : 0.44),
-                shattered: false,
-                isKnight: move.piece.type === 'n',
-                isCastle: move.castle,
-                isPromo: Boolean(move.promotion),
-                promoId: result.placedPiece.id,
-                promoType: result.placedPiece.type,
-                promoColor: result.placedPiece.color,
-                status: result.status
-            };
-        }
-
-        function finishMoveAnimation() {
-            const anim = activeMoveAnim;
-            activeMoveAnim = null;
-
-            if (anim.victimMesh) {
-                piecesGroup.remove(anim.victimMesh);
-            }
-            if (anim.isCastle || anim.isPromo) {
-                syncPiecesImmediate();
-            } else {
-                SoundFX.playThud();
-            }
-
-            if (anim.status.inCheck) SoundFX.playCheck();
-
-            isAnimating = false;
-            refreshHighlights();
-            updateHUD();
-
-            if (gameMode === 'ai' && engine.turn === BLACK && anim.status.state === 'playing') {
-                setTimeout(() => {
-                    if (engine.turn === BLACK && !isAnimating) {
-                        const aiMove = engine.getBestMove(2);
-                        if (aiMove) executeMoveWithAnimation(aiMove, 'q');
-                    }
-                }, 420);
-            }
-        }
-
-        function startNewGame(fromRemote = false) {
-            hideGameOver();
-            hideDrawOfferToast();
-            hideDisconnectBanner();
-            restoreBoard();
-            engine.reset();
-            selectedSquare = null;
-            legalMovesForSelected = [];
-            lastMoveInfo = null;
-            isAnimating = false;
-            activeMoveAnim = null;
-            onlineGameOver = null;
-            myDrawOfferUsed = false;
-            resetDrawButton();
-            setOnlineActionButtonsVisible(gameMode === 'online' && Boolean(conn && conn.open));
-            syncPiecesImmediate();
-            refreshHighlights();
-            updateHUD();
-            SoundFX.playChime(392, 0.5, 0.14);
-            if (gameMode === 'online' && !fromRemote && conn && conn.open) {
-                conn.send({ type: 'new_game' });
-            }
-        }
-
-        // =========================================================================
-        // 9. UI EVENT BINDINGS
-        // =========================================================================
-        document.getElementById('btn-mode-ai').addEventListener('click', () => {
-            cleanupOnline();
-            gameMode = 'ai';
-            document.getElementById('btn-mode-ai').classList.add('active-mode');
-            document.getElementById('btn-mode-pvp').classList.remove('active-mode');
-            document.getElementById('btn-mode-online').classList.remove('active-mode');
-            document.getElementById('btn-undo').classList.remove('hidden');
-            document.getElementById('btn-new-game').classList.remove('hidden');
-            document.getElementById('mode-badge').textContent = 'vs AI';
-            startNewGame();
-        });
-
-        document.getElementById('btn-mode-pvp').addEventListener('click', () => {
-            cleanupOnline();
-            gameMode = 'pvp';
-            document.getElementById('btn-mode-pvp').classList.add('active-mode');
-            document.getElementById('btn-mode-ai').classList.remove('active-mode');
-            document.getElementById('btn-mode-online').classList.remove('active-mode');
-            document.getElementById('btn-undo').classList.remove('hidden');
-            document.getElementById('btn-new-game').classList.remove('hidden');
-            document.getElementById('mode-badge').textContent = '2-Player';
-            startNewGame();
-        });
-
-        document.getElementById('btn-mode-online').addEventListener('click', () => {
-            openOnlineModal();
-        });
-
-        document.getElementById('btn-host-room').addEventListener('click', hostOnlineRoom);
-
-        document.getElementById('btn-delete-room').addEventListener('click', () => {
-            cleanupOnline();
-            const statusEl = document.getElementById('online-status');
-            if (statusEl) statusEl.textContent = 'Room deleted.';
-        });
-
-        document.getElementById('btn-join-room').addEventListener('click', () => {
-            joinOnlineRoom(document.getElementById('join-code-input').value);
-        });
-
-        document.getElementById('join-code-input').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                joinOnlineRoom(e.target.value);
-            }
-        });
-
-        function openOnlineModal() {
-            const modal = document.getElementById('online-modal');
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-            document.getElementById('online-status').textContent = '';
-        }
-
-        function closeOnlineModal() {
-            const modal = document.getElementById('online-modal');
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-        }
-
-        function cleanupOnline() {
+        function cleanupOnline({ notifyClosed = true, notifyBye = true } = {}) {
+            onlineAttemptId += 1;
             clearJoinTimeout();
+            clearRelayTimers();
             hideDisconnectBanner();
+
+            const wasHost = onlineColor === WHITE;
+            const oldCode = currentRoomCode;
+            const oldRelayClient = relayClient;
+            const oldRelayTopics = relayTopics;
+            const oldRelaySid = relaySid;
+            const oldRemoteSid = relayRemoteSid;
+
+            // Null references before closing so local disconnect handlers never self-crumble
+            relayClient = null;
+            relayTopics = null;
+            relaySid = '';
+            relayRemoteSid = '';
+
+            if (pendingPeerConn) {
+                const oldPending = pendingPeerConn;
+                pendingPeerConn = null;
+                try { oldPending.close(); } catch (e) {}
+            }
             if (conn) {
                 const oldConn = conn;
                 conn = null;
-                try { oldConn.close(); } catch (e) {}
+                if (!oldConn.isRelay) {
+                    try { oldConn.close(); } catch (e) {}
+                }
             }
             if (peer) {
                 try { peer.destroy(); } catch (e) {}
                 peer = null;
             }
+
+            if (oldRelayClient) {
+                const flushAndEnd = (topic, payload) => {
+                    let ended = false;
+                    const endNow = () => {
+                        if (ended) return;
+                        ended = true;
+                        try { oldRelayClient.end(true); } catch (e) {}
+                    };
+                    try {
+                        oldRelayClient.publish(topic, JSON.stringify(payload), { qos: 1 }, endNow);
+                    } catch (e) {
+                        endNow();
+                    }
+                    setTimeout(endNow, 250);
+                };
+
+                if (notifyBye && oldRemoteSid && oldRelayTopics) {
+                    const targetTopic = wasHost ? oldRelayTopics.guest : oldRelayTopics.host;
+                    flushAndEnd(targetTopic, { __wc_ctrl: 'bye', from: oldRelaySid, to: oldRemoteSid });
+                } else if (notifyClosed && wasHost && !oldRemoteSid && oldRelayTopics) {
+                    flushAndEnd(oldRelayTopics.guest, { __wc_ctrl: 'closed', code: oldCode });
+                } else {
+                    try { oldRelayClient.end(true); } catch (e) {}
+                }
+            }
+
             onlineColor = null;
             currentRoomCode = '';
             onlineGameOver = null;
             myDrawOfferUsed = false;
+            peerSignaled = false;
+            peerSawUnavailable = false;
             hideDrawOfferToast();
             setOnlineActionButtonsVisible(false);
             resetDrawButton();
+            const badge = document.getElementById('mode-badge');
+            if (badge) badge.title = '';
             applyPlayerTheme(gameMode === 'pvp' && engine.turn === BLACK);
             resetCopyButton();
             const codeWrap = document.getElementById('host-code-wrap');
@@ -2535,11 +2413,215 @@
             return code;
         }
 
-        function hostOnlineRoom(retryCount = 0) {
-            cleanupOnline();
+        function startRelayHost(code, attemptId, showWaitingIfPeerPending = false, mqttWaitCount = 0) {
+            if (attemptId !== onlineAttemptId || relayClient || (conn && conn.open)) return;
+            if (typeof mqtt === 'undefined') {
+                // Retry briefly in case the async mqtt.js script is still downloading
+                if (mqttWaitCount < 4) {
+                    setTimeout(() => startRelayHost(code, attemptId, showWaitingIfPeerPending, mqttWaitCount + 1), 800);
+                } else if (showWaitingIfPeerPending && (!peer || !peer.open)) {
+                    const statusEl = document.getElementById('online-status');
+                    if (statusEl) statusEl.textContent = 'Could not reach online servers. Check your connection.';
+                }
+                return;
+            }
+            const topics = getRelayTopics(code);
+            const mySid = createSessionId('host');
+            relayTopics = topics;
+            relaySid = mySid;
+            let activeAdapter = null;
+
+            connectMqttBroker(
+                {
+                    clientId: `wc_h_${code}_${Math.random().toString(16).slice(2, 8)}`,
+                    will: {
+                        topic: topics.guest,
+                        payload: JSON.stringify({ __wc_ctrl: 'bye', from: mySid }),
+                        qos: 1,
+                        retain: false
+                    }
+                },
+                attemptId,
+                (client) => {
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) {
+                        try { client.end(true); } catch (e) {}
+                        return;
+                    }
+                    relayClient = client;
+                    client.subscribe(topics.host, { qos: 1 }, (err) => {
+                        if (err || attemptId !== onlineAttemptId || (conn && conn.open)) return;
+                        if (showWaitingIfPeerPending || document.getElementById('host-code-wrap').classList.contains('hidden')) {
+                            document.getElementById('host-code-display').textContent = code;
+                            document.getElementById('host-code-wrap').classList.remove('hidden');
+                            const statusEl = document.getElementById('online-status');
+                            if (statusEl && (!peer || !peer.open)) {
+                                statusEl.textContent = 'Waiting for opponent (global relay ready)...';
+                            }
+                        }
+                    });
+
+                    client.on('message', (topic, payload) => {
+                        if (topic !== topics.host || attemptId !== onlineAttemptId) return;
+                        let msg = null;
+                        try {
+                            msg = JSON.parse(decodeMqttPayload(payload));
+                        } catch (e) {
+                            return;
+                        }
+                        if (!msg || typeof msg !== 'object') return;
+
+                        if (msg.__wc_ctrl === 'hello' && msg.from) {
+                            if (conn && conn.open) {
+                                const ctrl = (activeAdapter && msg.from === relayRemoteSid) ? 'welcome' : 'full';
+                                client.publish(topics.guest, JSON.stringify({
+                                    __wc_ctrl: ctrl,
+                                    from: mySid,
+                                    to: msg.from
+                                }), { qos: 1 });
+                                return;
+                            }
+                            relayRemoteSid = msg.from;
+                            // Quietly close PeerJS now that the relay channel won the handshake
+                            if (pendingPeerConn) {
+                                const pc = pendingPeerConn;
+                                pendingPeerConn = null;
+                                try { pc.close(); } catch (e) {}
+                            }
+                            if (peer) {
+                                const oldPeer = peer;
+                                peer = null;
+                                try { oldPeer.destroy(); } catch (e) {}
+                            }
+                            activeAdapter = createRelayAdapter(client, topics.guest, mySid, msg.from);
+                            wireConnection(activeAdapter);
+                            client.publish(topics.guest, JSON.stringify({
+                                __wc_ctrl: 'welcome',
+                                from: mySid,
+                                to: msg.from
+                            }), { qos: 1 });
+                            activeAdapter._emitOpen();
+                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && activeAdapter) {
+                            activeAdapter._emitClose();
+                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                            activeAdapter._emitData(msg);
+                        }
+                    });
+                },
+                () => {
+                    if (attemptId === onlineAttemptId && (!peer || !peer.open)) {
+                        const statusEl = document.getElementById('online-status');
+                        if (statusEl) statusEl.textContent = 'Could not reach online servers. Check your connection.';
+                    }
+                }
+            );
+        }
+
+        function startRelayGuest(code, attemptId) {
             const statusEl = document.getElementById('online-status');
-            if (typeof Peer === 'undefined') {
-                statusEl.textContent = 'PeerJS failed to load. Check your internet connection.';
+            const topics = getRelayTopics(code);
+            const mySid = createSessionId('guest');
+            relayTopics = topics;
+            relaySid = mySid;
+            let matched = false;
+            let activeAdapter = null;
+
+            connectMqttBroker(
+                {
+                    clientId: `wc_g_${code}_${Math.random().toString(16).slice(2, 8)}`,
+                    will: {
+                        topic: topics.host,
+                        payload: JSON.stringify({ __wc_ctrl: 'bye', from: mySid }),
+                        qos: 1,
+                        retain: false
+                    }
+                },
+                attemptId,
+                (client) => {
+                    if (attemptId !== onlineAttemptId) {
+                        try { client.end(true); } catch (e) {}
+                        return;
+                    }
+                    relayClient = client;
+                    client.subscribe(topics.guest, { qos: 1 }, (err) => {
+                        if (err || attemptId !== onlineAttemptId) return;
+
+                        const sendHello = () => {
+                            if (matched || attemptId !== onlineAttemptId) return;
+                            try {
+                                client.publish(topics.host, JSON.stringify({
+                                    __wc_ctrl: 'hello',
+                                    from: mySid
+                                }), { qos: 1 });
+                            } catch (e) {}
+                        };
+                        sendHello();
+                        relayHelloTimer = setInterval(sendHello, 1200);
+
+                        clearJoinTimeout();
+                        joinTimeoutTimer = setTimeout(() => {
+                            if (!matched && attemptId === onlineAttemptId) {
+                                const msg = peerSawUnavailable
+                                    ? `Room ${code} does not exist or was deleted.`
+                                    : (peerSignaled
+                                        ? `Found room ${code}, but direct and relay connections timed out.`
+                                        : `Room ${code} does not exist or is no longer available.`);
+                                cleanupOnline({ notifyClosed: false, notifyBye: false });
+                                if (statusEl) statusEl.textContent = msg;
+                            }
+                        }, 6500);
+                    });
+
+                    client.on('message', (topic, payload) => {
+                        if (topic !== topics.guest || attemptId !== onlineAttemptId) return;
+                        let msg = null;
+                        try {
+                            msg = JSON.parse(decodeMqttPayload(payload));
+                        } catch (e) {
+                            return;
+                        }
+                        if (!msg || typeof msg !== 'object') return;
+
+                        if (msg.__wc_ctrl === 'welcome' && msg.to === mySid && !matched) {
+                            matched = true;
+                            clearRelayTimers();
+                            clearJoinTimeout();
+                            relayRemoteSid = msg.from;
+                            activeAdapter = createRelayAdapter(client, topics.host, mySid, msg.from);
+                            wireConnection(activeAdapter);
+                            activeAdapter._emitOpen();
+                        } else if (msg.__wc_ctrl === 'full' && msg.to === mySid && !matched) {
+                            cleanupOnline({ notifyClosed: false, notifyBye: false });
+                            if (statusEl) statusEl.textContent = `Room ${code} is already full.`;
+                        } else if (msg.__wc_ctrl === 'closed' && !matched) {
+                            cleanupOnline({ notifyClosed: false, notifyBye: false });
+                            if (statusEl) statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && activeAdapter) {
+                            activeAdapter._emitClose();
+                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                            activeAdapter._emitData(msg);
+                        }
+                    });
+                },
+                () => {
+                    if (attemptId === onlineAttemptId) {
+                        const msg = peerSawUnavailable
+                            ? `Room ${code} does not exist or was deleted.`
+                            : (peerSignaled
+                                ? 'Direct link blocked by firewall and relay server is unreachable.'
+                                : 'Could not reach online servers. Check your internet connection.');
+                        cleanupOnline({ notifyClosed: false, notifyBye: false });
+                        if (statusEl) statusEl.textContent = msg;
+                    }
+                }
+            );
+        }
+
+        function hostOnlineRoom(retryCount = 0) {
+            cleanupOnline({ notifyClosed: false, notifyBye: false });
+            const attemptId = onlineAttemptId;
+            const statusEl = document.getElementById('online-status');
+            if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') {
+                statusEl.textContent = 'Online libraries failed to load. Check your internet connection.';
                 return;
             }
             const code = generateRoomCode();
@@ -2548,29 +2630,73 @@
             statusEl.textContent = 'Creating room...';
             document.getElementById('join-section-wrap').classList.add('hidden');
             document.getElementById('join-code-input').value = '';
+
+            if (typeof Peer === 'undefined') {
+                startRelayHost(code, attemptId, true);
+                return;
+            }
+
+            // Fallback timer so the room still opens via global relay if PeerJS signaling is blocked
+            relayHostStartTimer = setTimeout(() => {
+                if (attemptId === onlineAttemptId && (!conn || !conn.open)) {
+                    startRelayHost(code, attemptId, true);
+                }
+            }, 2500);
+
             try {
-                peer = new Peer(PEER_PREFIX + code);
+                peer = new Peer(PEER_PREFIX + code, { config: { iceServers: ICE_SERVERS } });
                 peer.on('open', () => {
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) {
+                        if (peer) {
+                            const p = peer;
+                            peer = null;
+                            try { p.destroy(); } catch (e) {}
+                        }
+                        return;
+                    }
+                    if (relayHostStartTimer) {
+                        clearTimeout(relayHostStartTimer);
+                        relayHostStartTimer = null;
+                    }
                     document.getElementById('host-code-display').textContent = code;
                     document.getElementById('host-code-wrap').classList.remove('hidden');
                     statusEl.textContent = 'Waiting for opponent to join...';
+                    // Also listen on global relay in the background for players behind strict NATs/firewalls
+                    startRelayHost(code, attemptId, false);
                 });
                 peer.on('connection', (connection) => {
                     if (conn && conn.open) {
-                        connection.close();
+                        try { connection.close(); } catch (e) {}
                         return;
                     }
                     wireConnection(connection);
                 });
                 peer.on('error', (err) => {
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
                     if (err && err.type === 'unavailable-id' && retryCount < 5) {
                         hostOnlineRoom(retryCount + 1);
                         return;
                     }
-                    statusEl.textContent = `Error: ${err.message || err.type}`;
+                    if (relayHostStartTimer) {
+                        clearTimeout(relayHostStartTimer);
+                        relayHostStartTimer = null;
+                    }
+                    if (typeof mqtt !== 'undefined') {
+                        startRelayHost(code, attemptId, true);
+                    } else {
+                        statusEl.textContent = `Error: ${err.message || err.type}`;
+                    }
                 });
             } catch (err) {
-                statusEl.textContent = `Could not start PeerJS: ${err.message || err}`;
+                if (relayHostStartTimer) {
+                    clearTimeout(relayHostStartTimer);
+                    relayHostStartTimer = null;
+                }
+                if (typeof mqtt !== 'undefined') {
+                    startRelayHost(code, attemptId, true);
+                } else {
+                    statusEl.textContent = `Could not start online room: ${err.message || err}`;
+                }
             }
         }
 
@@ -2585,46 +2711,115 @@
                 statusEl.textContent = 'You cannot join your own room.';
                 return;
             }
-            cleanupOnline();
-            if (typeof Peer === 'undefined') {
-                statusEl.textContent = 'PeerJS failed to load. Check your internet connection.';
+            cleanupOnline({ notifyClosed: false, notifyBye: false });
+            const attemptId = onlineAttemptId;
+            if (typeof Peer === 'undefined' && typeof mqtt === 'undefined') {
+                statusEl.textContent = 'Online libraries failed to load. Check your internet connection.';
                 return;
             }
             currentRoomCode = code;
             onlineColor = BLACK;
+            peerSignaled = false;
+            peerSawUnavailable = false;
             statusEl.textContent = `Connecting to room ${code}...`;
+
+            let relayStarted = false;
+            const tryRelayFallback = (reasonText) => {
+                if (relayStarted || attemptId !== onlineAttemptId || (conn && conn.open)) return;
+                relayStarted = true;
+                clearRelayTimers();
+                clearJoinTimeout();
+                if (pendingPeerConn) {
+                    const pc = pendingPeerConn;
+                    pendingPeerConn = null;
+                    try { pc.close(); } catch (e) {}
+                }
+                if (peer) {
+                    const oldPeer = peer;
+                    peer = null;
+                    try { oldPeer.destroy(); } catch (e) {}
+                }
+                if (typeof mqtt === 'undefined') {
+                    const msg = peerSawUnavailable
+                        ? `Room ${code} does not exist or was deleted.`
+                        : `Could not connect directly to room ${code} (firewall/NAT).`;
+                    cleanupOnline({ notifyClosed: false, notifyBye: false });
+                    statusEl.textContent = msg;
+                    return;
+                }
+                if (reasonText) statusEl.textContent = reasonText;
+                startRelayGuest(code, attemptId);
+            };
+
+            if (typeof Peer === 'undefined') {
+                tryRelayFallback(`Connecting to room ${code} via global relay...`);
+                return;
+            }
+
             try {
-                peer = new Peer();
+                peer = new Peer({ config: { iceServers: ICE_SERVERS } });
                 peer.on('open', () => {
-                    const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
-                    wireConnection(connection);
                     clearJoinTimeout();
-                    joinTimeoutTimer = setTimeout(() => {
-                        if (!conn || !conn.open) {
-                            cleanupOnline();
-                            statusEl.textContent = `Room ${code} does not exist or is no longer available.`;
+                    if (attemptId !== onlineAttemptId || relayStarted) return;
+                    const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
+                    peerSignaled = true;
+                    wireConnection(connection, () => {
+                        tryRelayFallback(`Direct link blocked — trying global relay for room ${code}...`);
+                    });
+
+                    try {
+                        connection.on('iceStateChanged', (state) => {
+                            if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
+                            if (state === 'failed' || state === 'closed') {
+                                tryRelayFallback(`Direct link blocked — trying global relay for room ${code}...`);
+                            }
+                        });
+                    } catch (e) {}
+
+                    clearRelayTimers();
+                    relayFallbackTimer = setTimeout(() => {
+                        if (attemptId === onlineAttemptId && (!conn || !conn.open)) {
+                            tryRelayFallback(`Direct link slow/blocked — trying global relay for room ${code}...`);
                         }
-                    }, 8000);
+                    }, 7000);
                 });
                 peer.on('error', (err) => {
-                    clearJoinTimeout();
+                    if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
                     if (err && err.type === 'peer-unavailable') {
-                        cleanupOnline();
-                        statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                        peerSawUnavailable = true;
+                        peerSignaled = false;
+                        tryRelayFallback(`Checking global relay for room ${code}...`);
                     } else {
-                        statusEl.textContent = `Error: ${err.message || err.type}`;
+                        tryRelayFallback(`Direct signaling failed — trying global relay for room ${code}...`);
                     }
                 });
-            } catch (err) {
                 clearJoinTimeout();
-                statusEl.textContent = `Could not start PeerJS: ${err.message || err}`;
+                joinTimeoutTimer = setTimeout(() => {
+                    if (attemptId === onlineAttemptId && !relayStarted && (!conn || !conn.open)) {
+                        tryRelayFallback(`Direct signaling timed out — trying global relay for room ${code}...`);
+                    }
+                }, 5000);
+            } catch (err) {
+                tryRelayFallback(`Direct link unavailable — trying global relay for room ${code}...`);
             }
         }
 
-        function wireConnection(connection) {
-            conn = connection;
-            conn.on('open', () => {
+        function wireConnection(connection, onPreOpenFailure = null) {
+            if (!connection.isRelay) {
+                pendingPeerConn = connection;
+            }
+            connection.on('open', () => {
+                if (conn && conn.open && conn !== connection) {
+                    try { connection.close(); } catch (e) {}
+                    return;
+                }
+                conn = connection;
+                if (!connection.isRelay) {
+                    pendingPeerConn = null;
+                    stopRelaySilent();
+                }
                 clearJoinTimeout();
+                clearRelayTimers();
                 closeOnlineModal();
                 gameMode = 'online';
                 document.getElementById('btn-mode-online').classList.add('active-mode');
@@ -2632,14 +2827,16 @@
                 document.getElementById('btn-mode-pvp').classList.remove('active-mode');
                 document.getElementById('btn-undo').classList.add('hidden');
                 document.getElementById('btn-new-game').classList.add('hidden');
-                document.getElementById('mode-badge').textContent = `Room ${currentRoomCode}`;
+                const badge = document.getElementById('mode-badge');
+                badge.textContent = `Room ${currentRoomCode}`;
+                badge.title = connection.isRelay ? 'Connected via Global Cloud Relay' : 'Connected via Direct P2P';
                 applyPlayerTheme(onlineColor === BLACK);
                 setOnlineActionButtonsVisible(true);
                 resetDrawButton();
                 setCameraPreset(onlineColor === WHITE ? 'white' : 'black');
                 startNewGame(true);
             });
-            conn.on('data', (data) => {
+            connection.on('data', (data) => {
                 if (!data || typeof data !== 'object') return;
                 if (data.type === 'move') {
                     const moves = engine.getLegalMovesForSquare(data.from.r, data.from.c);
@@ -2678,7 +2875,12 @@
                     SoundFX.playChime(293.66, 0.25, 0.12);
                 }
             });
-            conn.on('close', () => {
+            connection.on('close', () => {
+                if (!conn && connection === pendingPeerConn) {
+                    pendingPeerConn = null;
+                    if (typeof onPreOpenFailure === 'function') onPreOpenFailure();
+                    return;
+                }
                 if (conn !== connection) return;
                 if (gameMode === 'online') {
                     const gameEnded = Boolean(onlineGameOver) || engine.getGameStatus().state !== 'playing';
@@ -2689,6 +2891,7 @@
                         if (input) input.value = '';
                     }
                     conn = null;
+                    if (connection.isRelay) stopRelaySilent();
                     updatePlayAgainButtons(true);
                     showDisconnectBanner();
                     if (gameEnded) {
@@ -2699,17 +2902,511 @@
                     updateHUD();
                 }
             });
-            conn.on('error', () => {
-                if (gameMode !== 'online') {
-                    clearJoinTimeout();
-                    const statusEl = document.getElementById('online-status');
-                    if (statusEl) {
-                        statusEl.textContent = `Room ${currentRoomCode} does not exist or was deleted.`;
-                    }
-                    cleanupOnline();
+            connection.on('error', () => {
+                if (!conn && connection === pendingPeerConn && typeof onPreOpenFailure === 'function') {
+                    onPreOpenFailure();
                 }
             });
         }
+
+        // =========================================================================
+        // 9. MODALS, HUD SYNC, MOVE ANIMATION, INPUT & MODE CONTROLS
+        // =========================================================================
+        let aiMoveTimer = null;
+
+        function clearAIMoveTimer() {
+            if (aiMoveTimer) {
+                clearTimeout(aiMoveTimer);
+                aiMoveTimer = null;
+            }
+        }
+
+        function showGameOver(title, desc, icon = '♔') {
+            const titleEl = document.getElementById('gameover-title');
+            const descEl = document.getElementById('gameover-desc');
+            const iconEl = document.getElementById('gameover-icon');
+            const modal = document.getElementById('gameover-modal');
+            if (titleEl) titleEl.textContent = title;
+            if (descEl) descEl.textContent = desc;
+            if (iconEl) iconEl.textContent = icon;
+            updatePlayAgainButtons(true);
+            if (modal) {
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            }
+        }
+
+        function hideGameOver() {
+            const modal = document.getElementById('gameover-modal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+        }
+
+        function openOnlineModal() {
+            const modal = document.getElementById('online-modal');
+            if (modal) {
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            }
+        }
+
+        function closeOnlineModal() {
+            const modal = document.getElementById('online-modal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+        }
+
+        function updateHUD() {
+            const status = engine.getGameStatus();
+            const isEnded = Boolean(onlineGameOver) || status.state !== 'playing';
+            const statusPanel = document.getElementById('status-panel');
+            const turnOrb = document.getElementById('turn-orb');
+            const turnLabel = document.getElementById('turn-label');
+            const subtitle = document.getElementById('status-subtitle');
+
+            if (gameMode === 'pvp') {
+                applyPlayerTheme(engine.turn === BLACK);
+            } else if (gameMode === 'ai') {
+                applyPlayerTheme(false);
+            } else if (gameMode === 'online' && onlineColor) {
+                applyPlayerTheme(onlineColor === BLACK);
+            }
+
+            if (statusPanel) {
+                statusPanel.classList.toggle('check-alert', !isEnded && status.inCheck && !(gameMode === 'online' && !conn));
+            }
+
+            if (turnOrb) {
+                if (engine.turn === WHITE) {
+                    turnOrb.className = 'w-4 h-4 rounded-full border-2 border-amber-300 shadow-[0_0_12px_rgba(245,220,160,0.85)] bg-stone-100 transition-all duration-300';
+                } else {
+                    turnOrb.className = 'w-4 h-4 rounded-full border-2 border-sky-400 shadow-[0_0_12px_rgba(118,184,255,0.85)] bg-slate-900 transition-all duration-300';
+                }
+            }
+
+            if (gameMode === 'online' && !conn && !isEnded) {
+                if (turnLabel) turnLabel.textContent = 'Disconnected';
+                if (subtitle) subtitle.textContent = 'Opponent left the room';
+                setOnlineActionButtonsVisible(false);
+            } else if (onlineGameOver) {
+                if (turnLabel) turnLabel.textContent = onlineGameOver.title;
+                if (subtitle) subtitle.textContent = onlineGameOver.desc;
+                setOnlineActionButtonsVisible(false);
+            } else if (status.state === 'checkmate') {
+                const winnerName = status.winner === WHITE ? 'Ivory' : 'Onyx';
+                if (turnLabel) turnLabel.textContent = `Checkmate — ${winnerName} Wins`;
+                if (subtitle) subtitle.textContent = 'Victory by royal decree';
+                setOnlineActionButtonsVisible(false);
+            } else if (status.state === 'stalemate') {
+                if (turnLabel) turnLabel.textContent = 'Stalemate — Draw';
+                if (subtitle) subtitle.textContent = 'No legal moves remain';
+                setOnlineActionButtonsVisible(false);
+            } else if (status.state === 'draw') {
+                if (status.reason === '75-move') {
+                    if (turnLabel) turnLabel.textContent = 'Draw (75-Move Rule)';
+                    if (subtitle) subtitle.textContent = '75 moves without pawn move or capture';
+                } else {
+                    if (turnLabel) turnLabel.textContent = 'Draw (Repetition)';
+                    if (subtitle) subtitle.textContent = 'Threefold repetition reached';
+                }
+                setOnlineActionButtonsVisible(false);
+            } else {
+                const turnName = engine.turn === WHITE ? 'Ivory' : 'Onyx';
+                if (turnLabel) turnLabel.textContent = `${turnName}'s Turn`;
+                if (subtitle) {
+                    if (status.inCheck) {
+                        subtitle.textContent = 'CHECK! Defend your King';
+                    } else if (gameMode === 'online') {
+                        subtitle.textContent = engine.turn === onlineColor
+                            ? 'Your turn — select a piece'
+                            : "Waiting for opponent's move...";
+                    } else if (gameMode === 'ai' && engine.turn === BLACK) {
+                        subtitle.textContent = 'Wizard AI is pondering...';
+                    } else {
+                        subtitle.textContent = 'Select a piece to command';
+                    }
+                }
+            }
+
+            updatePlayAgainButtons(isEnded);
+
+            // Captured pieces & material advantage
+            const order = { q: 0, r: 1, b: 2, n: 3, p: 4 };
+            const matPoints = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+            const capWhiteEl = document.getElementById('captured-white');
+            const capBlackEl = document.getElementById('captured-black');
+            if (capWhiteEl) {
+                capWhiteEl.innerHTML = [...engine.captured.w]
+                    .sort((a, b) => (order[a] ?? 9) - (order[b] ?? 9))
+                    .map(t => `<span class="captured-glyph">${PIECE_GLYPHS.w[t]}</span>`)
+                    .join('');
+            }
+            if (capBlackEl) {
+                capBlackEl.innerHTML = [...engine.captured.b]
+                    .sort((a, b) => (order[a] ?? 9) - (order[b] ?? 9))
+                    .map(t => `<span class="captured-glyph">${PIECE_GLYPHS.b[t]}</span>`)
+                    .join('');
+            }
+
+            let whiteMat = 0;
+            let blackMat = 0;
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = engine.board[r][c];
+                    if (!p) continue;
+                    if (p.color === WHITE) whiteMat += matPoints[p.type] || 0;
+                    else blackMat += matPoints[p.type] || 0;
+                }
+            }
+            const advWhiteEl = document.getElementById('adv-white');
+            const advBlackEl = document.getElementById('adv-black');
+            if (advWhiteEl && advBlackEl) {
+                if (whiteMat > blackMat) {
+                    advWhiteEl.textContent = `+${whiteMat - blackMat}`;
+                    advBlackEl.textContent = '';
+                } else if (blackMat > whiteMat) {
+                    advBlackEl.textContent = `+${blackMat - whiteMat}`;
+                    advWhiteEl.textContent = '';
+                } else {
+                    advWhiteEl.textContent = '';
+                    advBlackEl.textContent = '';
+                }
+            }
+
+            // Move chronicle
+            const historyBody = document.getElementById('history-body');
+            if (historyBody) {
+                if (engine.moveNotations.length === 0) {
+                    historyBody.innerHTML = '<div class="text-amber-200/50 italic text-center py-2">No moves yet...</div>';
+                } else {
+                    let html = '';
+                    for (let i = 0; i < engine.moveNotations.length; i += 2) {
+                        const num = Math.floor(i / 2) + 1;
+                        const wMove = engine.moveNotations[i] || '';
+                        const bMove = engine.moveNotations[i + 1] || '';
+                        html += `<div class="grid grid-cols-[26px_1fr_1fr] gap-1 items-center py-0.5 border-b border-amber-500/10">
+                            <span class="text-amber-300/60 font-gothic text-[10px]">${num}.</span>
+                            <span class="text-stone-100">${wMove}</span>
+                            <span class="text-amber-300">${bMove}</span>
+                        </div>`;
+                    }
+                    historyBody.innerHTML = html;
+                    historyBody.scrollTop = historyBody.scrollHeight;
+                }
+            }
+        }
+
+        function executeMoveWithAnimation(move, promoChoice = 'q', isRemote = false) {
+            if (isAnimating || isCrumbling || onlineGameOver) return;
+            if (gameMode === 'online' && !isRemote) {
+                if (!conn || !conn.open) return;
+                conn.send({
+                    type: 'move',
+                    from: { r: move.from.r, c: move.from.c },
+                    to: { r: move.to.r, c: move.to.c },
+                    promo: promoChoice || 'q'
+                });
+            }
+
+            clearAIMoveTimer();
+            selectedSquare = null;
+            legalMovesForSelected = [];
+
+            const attackerMesh = pieceMeshes.get(move.piece.id) || null;
+            const victimMesh = move.capture ? (pieceMeshes.get(move.capture.id) || null) : null;
+            const fromPos = boardToWorld(move.from.r, move.from.c);
+            const toPos = boardToWorld(move.to.r, move.to.c);
+            const victimPos = move.enPassant
+                ? boardToWorld(move.epCapturePos.r, move.epCapturePos.c)
+                : toPos.clone();
+
+            let isCastle = false;
+            let rookMesh = null;
+            let rookFromPos = null;
+            let rookToPos = null;
+            if (move.castle === 'K' || move.castle === 'Q') {
+                isCastle = true;
+                const row = move.from.r;
+                const rookFromCol = move.castle === 'K' ? 7 : 0;
+                const rookToCol = move.castle === 'K' ? 5 : 3;
+                const rookPiece = engine.board[row][rookFromCol];
+                if (rookPiece) rookMesh = pieceMeshes.get(rookPiece.id) || null;
+                rookFromPos = boardToWorld(row, rookFromCol);
+                rookToPos = boardToWorld(row, rookToCol);
+            }
+
+            const result = engine.makeMove(move, promoChoice);
+            lastMoveInfo = {
+                from: { r: move.from.r, c: move.from.c },
+                to: { r: move.to.r, c: move.to.c }
+            };
+
+            isAnimating = true;
+            SoundFX.playStoneSlide();
+            renderHighlights(null, [], lastMoveInfo, null);
+
+            activeMoveAnim = {
+                move,
+                result,
+                attackerMesh,
+                victimMesh,
+                victimPos,
+                victimColor: move.capture ? move.capture.color : null,
+                isKnight: move.piece.type === 'n',
+                isCastle,
+                rookMesh,
+                rookFromPos,
+                rookToPos,
+                fromPos,
+                toPos,
+                t: 0,
+                duration: move.capture ? 0.85 : (isCastle ? 0.90 : 0.42),
+                shattered: false
+            };
+        }
+
+        function finishMoveAnimation() {
+            const anim = activeMoveAnim;
+            activeMoveAnim = null;
+            isAnimating = false;
+            if (!anim) return;
+
+            syncPiecesImmediate();
+            refreshHighlights();
+            updateHUD();
+
+            const status = anim.result.status;
+            if (anim.move.promotion) {
+                SoundFX.playChime(659.25, 0.35, 0.16);
+            } else if (!anim.move.capture && !status.inCheck && status.state === 'playing') {
+                SoundFX.playThud();
+            }
+
+            if (status.state === 'checkmate') {
+                const winnerName = status.winner === WHITE ? 'Ivory' : 'Onyx';
+                hideDrawOfferToast();
+                setOnlineActionButtonsVisible(false);
+                SoundFX.playCheck();
+                showGameOver('CHECKMATE', `${winnerName} claims dominion over the Great Hall.`, status.winner === WHITE ? '♔' : '♚');
+                return;
+            }
+            if (status.state === 'stalemate') {
+                hideDrawOfferToast();
+                setOnlineActionButtonsVisible(false);
+                showGameOver('STALEMATE', 'No legal moves remain. The battle ends in a draw.', '⚖');
+                return;
+            }
+            if (status.state === 'draw') {
+                hideDrawOfferToast();
+                setOnlineActionButtonsVisible(false);
+                const desc = status.reason === '75-move'
+                    ? '75 moves passed without a pawn move or capture.'
+                    : 'The same position was reached three times (Threefold Repetition).';
+                showGameOver('DRAW', desc, '⚖');
+                return;
+            }
+
+            if (status.inCheck) {
+                SoundFX.playCheck();
+            }
+
+            if (gameMode === 'ai' && engine.turn === BLACK) {
+                const expectedMoveCount = engine.history.length;
+                clearAIMoveTimer();
+                aiMoveTimer = setTimeout(() => {
+                    aiMoveTimer = null;
+                    if (
+                        gameMode !== 'ai' ||
+                        engine.turn !== BLACK ||
+                        engine.history.length !== expectedMoveCount ||
+                        isAnimating ||
+                        isCrumbling ||
+                        engine.getGameStatus().state !== 'playing'
+                    ) {
+                        return;
+                    }
+                    const aiMove = engine.getBestMove(2);
+                    if (aiMove) executeMoveWithAnimation(aiMove, 'q', false);
+                }, 380);
+            }
+        }
+
+        function handleBoardClick(clientX, clientY) {
+            if (isAnimating || pendingPromo || isCrumbling || onlineGameOver) return;
+            if (engine.getGameStatus().state !== 'playing') return;
+            if (gameMode === 'ai' && engine.turn !== WHITE) return;
+            if (gameMode === 'online' && (!conn || !conn.open || engine.turn !== onlineColor)) return;
+
+            const rect = renderer.domElement.getBoundingClientRect();
+            pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+            pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+            raycaster.setFromCamera(pointerNDC, camera);
+
+            let clickedSquare = null;
+            const tileHits = raycaster.intersectObjects(tileMeshes, false);
+            const pieceHits = raycaster.intersectObjects(piecesGroup.children, true);
+
+            let pieceSquare = null;
+            let pieceDist = Infinity;
+            if (pieceHits.length > 0) {
+                let obj = pieceHits[0].object;
+                while (obj && !obj.userData.isPiece) obj = obj.parent;
+                if (obj && obj.userData.pieceId != null) {
+                    const pid = obj.userData.pieceId;
+                    for (let r = 0; r < 8; r++) {
+                        for (let c = 0; c < 8; c++) {
+                            if (engine.board[r][c]?.id === pid) {
+                                pieceSquare = { r, c };
+                                pieceDist = pieceHits[0].distance;
+                                break;
+                            }
+                        }
+                        if (pieceSquare) break;
+                    }
+                }
+            }
+
+            if (tileHits.length > 0 && tileHits[0].distance < pieceDist) {
+                const { r, c } = tileHits[0].object.userData;
+                clickedSquare = { r, c };
+            } else if (pieceSquare) {
+                clickedSquare = pieceSquare;
+            } else if (tileHits.length > 0) {
+                const { r, c } = tileHits[0].object.userData;
+                clickedSquare = { r, c };
+            }
+
+            if (!clickedSquare) {
+                selectedSquare = null;
+                legalMovesForSelected = [];
+                refreshHighlights();
+                return;
+            }
+
+            const { r, c } = clickedSquare;
+            if (selectedSquare) {
+                const chosenMove = legalMovesForSelected.find(m => m.to.r === r && m.to.c === c);
+                if (chosenMove) {
+                    if (chosenMove.promotion) {
+                        pendingPromo = chosenMove;
+                        const pm = document.getElementById('promo-modal');
+                        if (pm) {
+                            pm.classList.remove('hidden');
+                            pm.classList.add('flex');
+                        }
+                    } else {
+                        executeMoveWithAnimation(chosenMove, 'q', false);
+                    }
+                    return;
+                }
+            }
+
+            const piece = engine.board[r][c];
+            const canSelect = piece && piece.color === engine.turn && (gameMode !== 'online' || piece.color === onlineColor);
+            if (canSelect) {
+                if (selectedSquare && selectedSquare.r === r && selectedSquare.c === c) {
+                    selectedSquare = null;
+                    legalMovesForSelected = [];
+                } else {
+                    selectedSquare = { r, c };
+                    legalMovesForSelected = engine.getLegalMovesForSquare(r, c);
+                    SoundFX.playChime(392.0, 0.12, 0.08);
+                }
+            } else {
+                selectedSquare = null;
+                legalMovesForSelected = [];
+            }
+            refreshHighlights();
+        }
+
+        function startNewGame(isRemote = false) {
+            clearAIMoveTimer();
+            if (gameMode === 'online' && !isRemote) {
+                if (onlineColor !== WHITE || !conn || !conn.open) return;
+                conn.send({ type: 'new_game' });
+            }
+
+            restoreBoard();
+            hideGameOver();
+            hideDrawOfferToast();
+            hideDisconnectBanner();
+
+            pendingPromo = null;
+            const pm = document.getElementById('promo-modal');
+            if (pm) {
+                pm.classList.add('hidden');
+                pm.classList.remove('flex');
+            }
+            activeMoveAnim = null;
+            isAnimating = false;
+            selectedSquare = null;
+            legalMovesForSelected = [];
+            lastMoveInfo = null;
+            onlineGameOver = null;
+            myDrawOfferUsed = false;
+
+            engine.reset();
+            if (gameMode === 'online') {
+                setOnlineActionButtonsVisible(Boolean(conn && conn.open));
+                resetDrawButton();
+                applyPlayerTheme(onlineColor === BLACK);
+            } else {
+                setOnlineActionButtonsVisible(false);
+                applyPlayerTheme(false);
+            }
+
+            syncPiecesImmediate();
+            refreshHighlights();
+            updateHUD();
+        }
+
+        function switchToLocalMode(mode) {
+            clearAIMoveTimer();
+            if (gameMode === 'online') {
+                cleanupOnline({ notifyClosed: true, notifyBye: true });
+            }
+            gameMode = mode;
+            document.getElementById('btn-mode-ai').classList.toggle('active-mode', mode === 'ai');
+            document.getElementById('btn-mode-pvp').classList.toggle('active-mode', mode === 'pvp');
+            document.getElementById('btn-mode-online').classList.remove('active-mode');
+            document.getElementById('btn-undo').classList.remove('hidden');
+            document.getElementById('btn-new-game').classList.remove('hidden');
+            document.getElementById('btn-play-again').classList.add('hidden');
+            setOnlineActionButtonsVisible(false);
+            const badge = document.getElementById('mode-badge');
+            if (badge) {
+                badge.textContent = mode === 'ai' ? 'vs AI' : '2-Player';
+                badge.title = '';
+            }
+            setCameraPreset('white');
+            startNewGame(true);
+        }
+
+        document.getElementById('btn-mode-ai').addEventListener('click', () => switchToLocalMode('ai'));
+        document.getElementById('btn-mode-pvp').addEventListener('click', () => switchToLocalMode('pvp'));
+        document.getElementById('btn-mode-online').addEventListener('click', () => {
+            if (!currentRoomCode) {
+                const statusEl = document.getElementById('online-status');
+                if (statusEl) statusEl.textContent = '';
+            }
+            openOnlineModal();
+        });
+        document.getElementById('btn-host-room').addEventListener('click', () => hostOnlineRoom());
+        document.getElementById('btn-delete-room').addEventListener('click', () => {
+            cleanupOnline({ notifyClosed: true, notifyBye: false });
+            const statusEl = document.getElementById('online-status');
+            if (statusEl) statusEl.textContent = 'Room deleted.';
+        });
+        document.getElementById('btn-join-room').addEventListener('click', () => {
+            joinOnlineRoom(document.getElementById('join-code-input').value);
+        });
+        document.getElementById('join-code-input').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') joinOnlineRoom(e.target.value);
+        });
 
         document.getElementById('btn-copy-code').addEventListener('click', (e) => {
             if (!currentRoomCode) return;
@@ -2731,6 +3428,12 @@
         document.getElementById('btn-close-online').addEventListener('click', () => {
             closeOnlineModal();
             if (gameMode !== 'online') cleanupOnline();
+        });
+
+        window.addEventListener('beforeunload', () => {
+            if (conn || relayClient || peer) {
+                cleanupOnline({ notifyClosed: true, notifyBye: true });
+            }
         });
 
         document.getElementById('btn-resign').addEventListener('click', () => {
