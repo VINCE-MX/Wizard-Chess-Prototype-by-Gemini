@@ -1953,6 +1953,14 @@
         let copyResetTimer = null;
         let onlineGameOver = null; // { title, desc, icon }
         let myDrawOfferUsed = false;
+        let joinTimeoutTimer = null;
+
+        function clearJoinTimeout() {
+            if (joinTimeoutTimer) {
+                clearTimeout(joinTimeoutTimer);
+                joinTimeoutTimer = null;
+            }
+        }
 
         function hideDrawOfferToast() {
             const toast = document.getElementById('draw-offer-toast');
@@ -2400,6 +2408,7 @@
         }
 
         function cleanupOnline() {
+            clearJoinTimeout();
             if (conn) {
                 try { conn.close(); } catch (e) {}
                 conn = null;
@@ -2493,11 +2502,25 @@
                 peer.on('open', () => {
                     const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
                     wireConnection(connection);
+                    clearJoinTimeout();
+                    joinTimeoutTimer = setTimeout(() => {
+                        if (!conn || !conn.open) {
+                            cleanupOnline();
+                            statusEl.textContent = `Room ${code} does not exist or is no longer available.`;
+                        }
+                    }, 8000);
                 });
                 peer.on('error', (err) => {
-                    statusEl.textContent = `Error: ${err.message || err.type}`;
+                    clearJoinTimeout();
+                    if (err && err.type === 'peer-unavailable') {
+                        cleanupOnline();
+                        statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                    } else {
+                        statusEl.textContent = `Error: ${err.message || err.type}`;
+                    }
                 });
             } catch (err) {
+                clearJoinTimeout();
                 statusEl.textContent = `Could not start PeerJS: ${err.message || err}`;
             }
         }
@@ -2505,6 +2528,7 @@
         function wireConnection(connection) {
             conn = connection;
             conn.on('open', () => {
+                clearJoinTimeout();
                 closeOnlineModal();
                 gameMode = 'online';
                 document.getElementById('btn-mode-online').classList.add('active-mode');
@@ -2575,6 +2599,16 @@
                         triggerBoardCrumble();
                     }
                     updateHUD();
+                }
+            });
+            conn.on('error', () => {
+                if (gameMode !== 'online') {
+                    clearJoinTimeout();
+                    const statusEl = document.getElementById('online-status');
+                    if (statusEl) {
+                        statusEl.textContent = `Room ${currentRoomCode} does not exist or was deleted.`;
+                    }
+                    cleanupOnline();
                 }
             });
         }
