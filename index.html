@@ -2455,6 +2455,7 @@
                     const pos = boardToWorld(r, c);
                     mesh.position.set(pos.x, 0, pos.z);
                     mesh.rotation.x = 0;
+                    mesh.rotation.y = p.color === WHITE ? Math.PI : 0;
                     mesh.rotation.z = 0;
                     if (mesh.userData.badge) mesh.userData.badge.visible = showLabels;
                 }
