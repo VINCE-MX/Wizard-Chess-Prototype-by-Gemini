@@ -1239,7 +1239,57 @@
             eastLbl.position.set(labelEdgeDist, -0.145, offset);
             boardGroup.add(eastLbl);
         }
-        // Save original board element transforms so we can crumble and restore cleanly
+
+        function boardToWorld(r, c) {
+            return new THREE.Vector3(
+                (c - 3.5) * SQUARE_SIZE,
+                0,
+                (r - 3.5) * SQUARE_SIZE
+            );
+        }
+
+        const tileMeshes = [];
+        const tileMap = Array.from({ length: 8 }, () => Array(8).fill(null));
+        const tileTopSize = SQUARE_SIZE * 0.915;
+        const tileGeo = new THREE.BoxGeometry(tileTopSize, 0.14, tileTopSize);
+        const tileBevelGeo = new THREE.BoxGeometry(SQUARE_SIZE * 0.955, 0.06, SQUARE_SIZE * 0.955);
+
+        for (let r = 0; r < 8; r++) {
+            for (let c = 0; c < 8; c++) {
+                const isLight = (r + c) % 2 === 0;
+                const mat = new THREE.MeshStandardMaterial({
+                    color: isLight ? 0xe5dccb : 0x1b1723,
+                    map: isLight ? alabasterTex : obsidianTex,
+                    roughness: isLight ? 0.28 : 0.24,
+                    metalness: isLight ? 0.08 : 0.30,
+                    emissive: 0x000000,
+                    emissiveIntensity: 0
+                });
+                const tile = new THREE.Mesh(tileGeo, mat);
+                const pos = boardToWorld(r, c);
+                tile.position.set(pos.x, -0.07, pos.z);
+                tile.receiveShadow = true;
+                tile.castShadow = true;
+                tile.userData = { isTile: true, r, c, isLight };
+                boardGroup.add(tile);
+                tileMeshes.push(tile);
+                tileMap[r][c] = tile;
+
+                const bevel = new THREE.Mesh(
+                    tileBevelGeo,
+                    new THREE.MeshStandardMaterial({
+                        color: isLight ? 0xb5a892 : 0x110e17,
+                        roughness: 0.6,
+                        metalness: 0.15
+                    })
+                );
+                bevel.position.set(pos.x, -0.105, pos.z);
+                bevel.receiveShadow = true;
+                boardGroup.add(bevel);
+            }
+        }
+
+        // Save original board element transforms (including all 64 tiles & bevels) so we can crumble and restore cleanly
         const boardCrumbleItems = boardGroup.children.map((obj) => ({
             obj,
             origPos: obj.position.clone(),
@@ -1287,67 +1337,6 @@
             for (const item of boardCrumbleItems) {
                 item.obj.position.copy(item.origPos);
                 item.obj.rotation.copy(item.origRot);
-            }
-        }
-
-        function cleanupOnline() {
-            if (conn) {
-                try { conn.close(); } catch (e) {}
-                conn = null;
-            }
-            if (peer) {
-                try { peer.destroy(); } catch (e) {}
-                peer = null;
-            }
-            onlineColor = null;
-            currentRoomCode = '';
-            resetCopyButton();
-            const hostWrap = document.getElementById('host-code-wrap');
-            const hostDisplay = document.getElementById('host-code-display');
-            const joinWrap = document.getElementById('join-section-wrap');
-            if (hostWrap) hostWrap.classList.add('hidden');
-            if (hostDisplay) hostDisplay.textContent = '----';
-            if (joinWrap) joinWrap.classList.remove('hidden');
-        }
-
-        const tileMeshes = [];
-        const tileMap = Array.from({ length: 8 }, () => Array(8).fill(null));
-        const tileTopSize = SQUARE_SIZE * 0.915;
-        const tileGeo = new THREE.BoxGeometry(tileTopSize, 0.14, tileTopSize);
-        const tileBevelGeo = new THREE.BoxGeometry(SQUARE_SIZE * 0.955, 0.06, SQUARE_SIZE * 0.955);
-
-        for (let r = 0; r < 8; r++) {
-            for (let c = 0; c < 8; c++) {
-                const isLight = (r + c) % 2 === 0;
-                const mat = new THREE.MeshStandardMaterial({
-                    color: isLight ? 0xe5dccb : 0x1b1723,
-                    map: isLight ? alabasterTex : obsidianTex,
-                    roughness: isLight ? 0.28 : 0.24,
-                    metalness: isLight ? 0.08 : 0.30,
-                    emissive: 0x000000,
-                    emissiveIntensity: 0
-                });
-                const tile = new THREE.Mesh(tileGeo, mat);
-                const pos = boardToWorld(r, c);
-                tile.position.set(pos.x, -0.07, pos.z);
-                tile.receiveShadow = true;
-                tile.castShadow = true;
-                tile.userData = { isTile: true, r, c, isLight };
-                boardGroup.add(tile);
-                tileMeshes.push(tile);
-                tileMap[r][c] = tile;
-
-                const bevel = new THREE.Mesh(
-                    tileBevelGeo,
-                    new THREE.MeshStandardMaterial({
-                        color: isLight ? 0xb5a892 : 0x110e17,
-                        roughness: 0.6,
-                        metalness: 0.15
-                    })
-                );
-                bevel.position.set(pos.x, -0.105, pos.z);
-                bevel.receiveShadow = true;
-                boardGroup.add(bevel);
             }
         }
 
@@ -1849,8 +1838,10 @@
             resetCopyButton();
             const hostWrap = document.getElementById('host-code-wrap');
             const hostDisplay = document.getElementById('host-code-display');
+            const joinWrap = document.getElementById('join-section-wrap');
             if (hostWrap) hostWrap.classList.add('hidden');
             if (hostDisplay) hostDisplay.textContent = '----';
+            if (joinWrap) joinWrap.classList.remove('hidden');
         }
 
         function openOnlineModal() {
