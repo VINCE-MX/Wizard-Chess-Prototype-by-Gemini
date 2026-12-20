@@ -2049,29 +2049,6 @@
             }
         }
 
-        function showDisconnectBanner() {
-            const banner = document.getElementById('disconnect-banner');
-            if (!banner) return;
-            if (disconnectBannerTimer) {
-                clearTimeout(disconnectBannerTimer);
-                disconnectBannerTimer = null;
-            }
-            banner.classList.remove('hidden');
-            disconnectBannerTimer = setTimeout(() => {
-                banner.classList.add('hidden');
-                disconnectBannerTimer = null;
-            }, 5000);
-        }
-
-        function hideDisconnectBanner() {
-            if (disconnectBannerTimer) {
-                clearTimeout(disconnectBannerTimer);
-                disconnectBannerTimer = null;
-            }
-            const banner = document.getElementById('disconnect-banner');
-            if (banner) banner.classList.add('hidden');
-        }
-
         function hideDrawOfferToast() {
             const toast = document.getElementById('draw-offer-toast');
             if (toast) toast.classList.add('hidden');
@@ -2522,8 +2499,9 @@
             clearJoinTimeout();
             hideDisconnectBanner();
             if (conn) {
-                try { conn.close(); } catch (e) {}
+                const oldConn = conn;
                 conn = null;
+                try { oldConn.close(); } catch (e) {}
             }
             if (peer) {
                 try { peer.destroy(); } catch (e) {}
@@ -2555,7 +2533,7 @@
             return code;
         }
 
-        function hostOnlineRoom() {
+        function hostOnlineRoom(retryCount = 0) {
             cleanupOnline();
             const statusEl = document.getElementById('online-status');
             if (typeof Peer === 'undefined') {
@@ -2583,6 +2561,10 @@
                     wireConnection(connection);
                 });
                 peer.on('error', (err) => {
+                    if (err && err.type === 'unavailable-id' && retryCount < 5) {
+                        hostOnlineRoom(retryCount + 1);
+                        return;
+                    }
                     statusEl.textContent = `Error: ${err.message || err.type}`;
                 });
             } catch (err) {
@@ -2695,6 +2677,7 @@
                 }
             });
             conn.on('close', () => {
+                if (conn !== connection) return;
                 if (gameMode === 'online') {
                     const gameEnded = Boolean(onlineGameOver) || engine.getGameStatus().state !== 'playing';
                     hideDrawOfferToast();
@@ -3117,10 +3100,10 @@
             }
         }
 
-        if (document.readyState === 'complete') {
-            bootGame();
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bootGame, { once: true });
         } else {
-            window.addEventListener('load', bootGame, { once: true });
+            bootGame();
         }
     })();
     </script>
