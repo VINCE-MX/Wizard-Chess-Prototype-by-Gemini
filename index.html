@@ -3099,6 +3099,8 @@
                 clearJoinTimeout();
                 clearRelayTimers();
                 closeOnlineModal();
+                const statusEl = document.getElementById('online-status');
+                if (statusEl) statusEl.textContent = '';
                 gameMode = 'online';
                 document.getElementById('btn-mode-online').classList.add('active-mode');
                 document.getElementById('btn-mode-ai').classList.remove('active-mode');
