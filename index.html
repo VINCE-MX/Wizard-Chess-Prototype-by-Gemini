@@ -198,6 +198,12 @@
         body.onyx-theme .hover\:bg-amber-900\/20:hover {
             background-color: rgba(30, 74, 130, 0.28) !important;
         }
+        body.onyx-theme #btn-resign {
+            border-color: rgba(239, 68, 68, 0.5);
+        }
+        body.onyx-theme #btn-resign:hover {
+            border-color: rgba(248, 113, 113, 0.95);
+        }
     </style>
 </head>
 <body>
@@ -2047,7 +2053,7 @@
                 turnLabel.textContent = onlineGameOver.title;
                 subtitle.textContent = onlineGameOver.desc;
                 updatePlayAgainButtons(true);
-            } else if (gameMode === 'online' && (!conn || !conn.open)) {
+            } else if (gameMode === 'online' && (!conn || !conn.open) && status.state === 'playing') {
                 turnLabel.textContent = 'Opponent Disconnected';
                 subtitle.textContent = 'The board crumbles into the void...';
                 updatePlayAgainButtons(true);
@@ -2548,6 +2554,7 @@
             });
             conn.on('close', () => {
                 if (gameMode === 'online') {
+                    const gameEnded = Boolean(onlineGameOver) || engine.getGameStatus().state !== 'playing';
                     hideDrawOfferToast();
                     setOnlineActionButtonsVisible(false);
                     if (onlineColor === BLACK) {
@@ -2556,7 +2563,11 @@
                     }
                     conn = null;
                     updatePlayAgainButtons(true);
-                    triggerBoardCrumble();
+                    if (gameEnded) {
+                        SoundFX.playDisconnectAlert();
+                    } else {
+                        triggerBoardCrumble();
+                    }
                     updateHUD();
                 }
             });
