@@ -2633,7 +2633,7 @@
             joinTimeoutTimer = setTimeout(() => {
                 if (!matched && attemptId === onlineAttemptId) {
                     cleanupOnline({ notifyClosed: false, notifyBye: false });
-                    if (statusEl) statusEl.textContent = `Room ${code} did not respond on HTTPS relay either. Make sure both tabs are updated and open.`;
+                    if (statusEl) statusEl.textContent = `Room ${code} does not exist, is occupied, or was deleted by its owner.`;
                 }
             }, 12000);
 
@@ -2665,7 +2665,7 @@
                     if (statusEl) statusEl.textContent = `Room ${code} is already full.`;
                 } else if (msg.__wc_ctrl === 'closed' && (!msg.code || msg.code === code) && !matched) {
                     cleanupOnline({ notifyClosed: false, notifyBye: false });
-                    if (statusEl) statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                    if (statusEl) statusEl.textContent = `Room ${code} does not exist, is occupied, or was deleted by its owner.`;
                 } else if (msg.__wc_ctrl === 'bye' && msg.from === relayRemoteSid && activeAdapter) {
                     activeAdapter._emitClose();
                 } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
@@ -2797,7 +2797,7 @@
                     setTimeout(() => startRelayGuest(code, attemptId, mqttWaitCount + 1), 750);
                 } else {
                     const msg = peerSawUnavailable
-                        ? `Room ${code} does not exist or was deleted.`
+                        ? `Room ${code} does not exist, is occupied, or was deleted by its owner.`
                         : (peerSignaled
                             ? 'Direct link blocked and the relay library failed to load.'
                             : 'Could not reach online servers. Check your internet connection.');
@@ -2894,7 +2894,7 @@
                             if (statusEl) statusEl.textContent = `Room ${code} is already full.`;
                         } else if (msg.__wc_ctrl === 'closed' && (!msg.code || msg.code === code) && !matched) {
                             cleanupOnline({ notifyClosed: false, notifyBye: false });
-                            if (statusEl) statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                            if (statusEl) statusEl.textContent = `Room ${code} does not exist, is occupied, or was deleted by its owner.`;
                         } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && client === relayClient && activeAdapter) {
                             activeAdapter._emitClose();
                         } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && client === relayClient && activeAdapter) {
@@ -3679,9 +3679,13 @@
         document.getElementById('btn-mode-ai').addEventListener('click', () => switchToLocalMode('ai'));
         document.getElementById('btn-mode-pvp').addEventListener('click', () => switchToLocalMode('pvp'));
         document.getElementById('btn-mode-online').addEventListener('click', () => {
-            if (!currentRoomCode) {
-                const statusEl = document.getElementById('online-status');
-                if (statusEl) statusEl.textContent = '';
+            const statusEl = document.getElementById('online-status');
+            if (statusEl) {
+                if (onlineColor === WHITE && currentRoomCode && (!conn || !conn.open)) {
+                    statusEl.textContent = 'Waiting for opponent...';
+                } else if (!currentRoomCode) {
+                    statusEl.textContent = '';
+                }
             }
             openOnlineModal();
         });
