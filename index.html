@@ -7,7 +7,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-    <script src="https://unpkg.com/mqtt@5.15.0/dist/mqtt.min.js" async></script>
+    <script src="https://unpkg.com/mqtt@5.15.0/dist/mqtt.min.js" async onerror="if(!window.mqtt){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/mqtt@5.15.0/dist/mqtt.min.js';s.async=true;document.head.appendChild(s);}"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700;900&family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
@@ -1998,9 +1998,12 @@
         ];
         const RELAY_PREFIX = 'wizard-chess-3d-v1-a8f3/';
         const RELAY_BROKERS = [
-            'wss://broker.emqx.io:8084/mqtt',
-            'wss://broker.hivemq.com:8884/mqtt'
+            { name: 'Shiftr', url: 'wss://public.cloud.shiftr.io', options: { username: 'public', password: 'public' } },
+            { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt', options: {} },
+            { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt', options: {} },
+            { name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081', options: {} }
         ];
+        const HTTPS_RELAY_BASE = 'https://ntfy.sh/wizchess-v1-a8f3-';
         let peer = null;
         let pendingPeerConn = null;
         let conn = null;
@@ -2011,12 +2014,16 @@
         let myDrawOfferUsed = false;
         let joinTimeoutTimer = null;
         let relayFallbackTimer = null;
-        let relayHelloTimer = null;
+        let relayHelloTimers = [];
         let relayHostStartTimer = null;
         let relayClient = null;
+        let relayPool = [];
+        let relayBrokerName = '';
         let relayTopics = null;
         let relaySid = '';
         let relayRemoteSid = '';
+        let relayLocked = false;
+        let httpsEventSource = null;
         let onlineAttemptId = 0;
         let peerSignaled = false;
         let peerSawUnavailable = false;
@@ -2035,10 +2042,10 @@
                 clearTimeout(relayFallbackTimer);
                 relayFallbackTimer = null;
             }
-            if (relayHelloTimer) {
-                clearInterval(relayHelloTimer);
-                relayHelloTimer = null;
+            for (const id of relayHelloTimers) {
+                clearInterval(id);
             }
+            relayHelloTimers = [];
             if (relayHostStartTimer) {
                 clearTimeout(relayHostStartTimer);
                 relayHostStartTimer = null;
@@ -2069,14 +2076,58 @@
             };
         }
 
+        function endMqttClientGracefully(client) {
+            if (!client) return;
+            let done = false;
+            const forceTimer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                try { client.end(true); } catch (e) {}
+            }, 300);
+            try {
+                // Graceful DISCONNECT prevents idle brokers from firing the Last Will ("bye")
+                client.end(false, {}, () => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(forceTimer);
+                });
+            } catch (e) {
+                clearTimeout(forceTimer);
+                try { client.end(true); } catch (err) {}
+            }
+        }
+
+        function closePoolExcept(keepClient = null) {
+            const oldPool = relayPool;
+            relayPool = [];
+            for (const entry of oldPool) {
+                if (entry.client && entry.client !== keepClient) {
+                    endMqttClientGracefully(entry.client);
+                }
+            }
+        }
+
         function stopRelaySilent() {
             const oldClient = relayClient;
+            const oldPool = relayPool;
+            const oldES = httpsEventSource;
             relayClient = null;
+            relayPool = [];
+            httpsEventSource = null;
             relayTopics = null;
             relaySid = '';
             relayRemoteSid = '';
-            if (oldClient) {
-                try { oldClient.end(true); } catch (e) {}
+            relayBrokerName = '';
+            relayLocked = false;
+            if (oldES) {
+                try { oldES.close(); } catch (e) {}
+            }
+            const seen = new Set();
+            for (const c of [oldClient, ...oldPool.map(e => e.client)]) {
+                if (c && !seen.has(c)) {
+                    seen.add(c);
+                    endMqttClientGracefully(c);
+                }
             }
         }
 
@@ -2149,59 +2200,82 @@
             };
         }
 
-        function connectMqttBroker(options, attemptId, onConnected, onAllFailed, brokerIndex = 0) {
+        function connectAllMqttBrokers(baseOptions, clientPrefix, attemptId, onBrokerConnected, onAllSettled) {
             if (attemptId !== onlineAttemptId) return;
-            if (typeof mqtt === 'undefined' || brokerIndex >= RELAY_BROKERS.length) {
-                if (onAllFailed) onAllFailed();
+            if (typeof mqtt === 'undefined') {
+                if (onAllSettled) onAllSettled([]);
                 return;
             }
-            const url = RELAY_BROKERS[brokerIndex];
-            let settled = false;
-            let client = null;
-            let timeoutId = null;
+            const connectedNames = [];
+            let remaining = RELAY_BROKERS.length;
 
-            const tryNext = () => {
-                if (settled) return;
-                settled = true;
-                if (timeoutId) clearTimeout(timeoutId);
-                if (client) {
-                    try { client.end(true); } catch (e) {}
-                }
-                if (attemptId === onlineAttemptId) {
-                    connectMqttBroker(options, attemptId, onConnected, onAllFailed, brokerIndex + 1);
-                }
-            };
+            RELAY_BROKERS.forEach((broker, idx) => {
+                let firstConnect = true;
+                let settled = false;
+                let client = null;
+                let timeoutId = null;
 
-            try {
-                client = mqtt.connect(url, {
-                    ...options,
-                    reconnectPeriod: 2000,
-                    connectTimeout: 4500,
-                    keepalive: 15,
-                    clean: true
-                });
-            } catch (e) {
-                tryNext();
-                return;
-            }
+                const markSettled = () => {
+                    if (settled) return;
+                    settled = true;
+                    if (timeoutId) {
+                        clearTimeout(timeoutId);
+                        timeoutId = null;
+                    }
+                    remaining -= 1;
+                    if (remaining === 0 && attemptId === onlineAttemptId && onAllSettled) {
+                        onAllSettled(connectedNames);
+                    }
+                };
 
-            timeoutId = setTimeout(() => {
-                if (!settled) tryNext();
-            }, 4800);
-
-            client.once('connect', () => {
-                if (settled) return;
-                settled = true;
-                if (timeoutId) clearTimeout(timeoutId);
-                if (attemptId !== onlineAttemptId) {
-                    try { client.end(true); } catch (e) {}
+                try {
+                    client = mqtt.connect(broker.url, {
+                        ...baseOptions,
+                        ...broker.options,
+                        clientId: `${clientPrefix}${idx}_${Math.random().toString(16).slice(2, 6)}`,
+                        protocolVersion: 4,
+                        reconnectPeriod: 2000,
+                        connectTimeout: 8500,
+                        keepalive: 15,
+                        clean: true
+                    });
+                } catch (e) {
+                    markSettled();
                     return;
                 }
-                onConnected(client, url);
-            });
 
-            client.on('error', () => {
-                if (!settled) tryNext();
+                relayPool.push({ name: broker.name, client });
+
+                timeoutId = setTimeout(() => {
+                    if (firstConnect && !settled) {
+                        relayPool = relayPool.filter(e => e.client !== client);
+                        endMqttClientGracefully(client);
+                        markSettled();
+                    }
+                }, 9000);
+
+                // Use .on('connect') so dropped sockets re-subscribe after automatic reconnect
+                client.on('connect', () => {
+                    if (attemptId !== onlineAttemptId) {
+                        endMqttClientGracefully(client);
+                        return;
+                    }
+                    const isFirst = firstConnect;
+                    if (firstConnect) {
+                        firstConnect = false;
+                        connectedNames.push(broker.name);
+                        markSettled();
+                    }
+                    onBrokerConnected(broker, client, isFirst, connectedNames);
+                });
+
+                client.on('error', () => {
+                    if (firstConnect && !settled) {
+                        relayPool = relayPool.filter(e => e.client !== client);
+                        endMqttClientGracefully(client);
+                        markSettled();
+                    }
+                });
             });
         }
 
@@ -2272,136 +2346,20 @@
             if (barBtn) barBtn.classList.toggle('hidden', !(isGameEnded && gameMode === 'online' && canPlayAgain));
         }
 
-        function resetDrawButton() {
-            const drawBtn = document.getElementById('btn-offer-draw');
-            if (!drawBtn) return;
-            drawBtn.disabled = false;
-            drawBtn.textContent = 'Draw';
-            drawBtn.classList.remove('opacity-50', 'cursor-not-allowed');
-        }
-
-        function resetCopyButton() {
-            if (copyResetTimer) {
-                clearTimeout(copyResetTimer);
-                copyResetTimer = null;
-            }
-            const copyBtn = document.getElementById('btn-copy-code');
-            if (copyBtn) copyBtn.textContent = 'Copy';
-        }
-
         function applyPlayerTheme(isOnyx) {
-            document.body.classList.toggle('onyx-theme', isOnyx);
-            const targetMat = isOnyx ? matBoardFrameBlue : matIvoryTrim;
-            for (const mesh of boardFrameMeshes) {
-                mesh.material = targetMat;
+            document.body.classList.toggle('onyx-theme', Boolean(isOnyx));
+            const frameMat = isOnyx ? matBoardFrameBlue : matIvoryTrim;
+            for (const f of boardFrameMeshes) {
+                f.material = frameMat;
             }
         }
 
-        function syncPiecesImmediate() {
-            while (piecesGroup.children.length > 0) piecesGroup.remove(piecesGroup.children[0]);
-            pieceMeshes.clear();
-
-            for (let r = 0; r < 8; r++) {
-                for (let c = 0; c < 8; c++) {
-                    const p = engine.board[r][c];
-                    if (p) {
-                        const mesh = createPieceMesh(p.type, p.color);
-                        const pos = boardToWorld(r, c);
-                        mesh.position.set(pos.x, 0, pos.z);
-                        mesh.userData.pieceId = p.id;
-                        piecesGroup.add(mesh);
-                        pieceMeshes.set(p.id, mesh);
-                    }
-                }
-            }
-        }
-
-        function refreshHighlights() {
-            const status = engine.getGameStatus();
-            const checkKing = status.inCheck ? engine.findKing(engine.turn) : null;
-            renderHighlights(selectedSquare, legalMovesForSelected, lastMoveInfo, checkKing);
-        }
-        function cleanupOnline({ notifyClosed = true, notifyBye = true } = {}) {
-            onlineAttemptId += 1;
-            clearJoinTimeout();
-            clearRelayTimers();
-            hideDisconnectBanner();
-
-            const wasHost = onlineColor === WHITE;
-            const oldCode = currentRoomCode;
-            const oldRelayClient = relayClient;
-            const oldRelayTopics = relayTopics;
-            const oldRelaySid = relaySid;
-            const oldRemoteSid = relayRemoteSid;
-
-            // Null references before closing so local disconnect handlers never self-crumble
-            relayClient = null;
-            relayTopics = null;
-            relaySid = '';
-            relayRemoteSid = '';
-
-            if (pendingPeerConn) {
-                const oldPending = pendingPeerConn;
-                pendingPeerConn = null;
-                try { oldPending.close(); } catch (e) {}
-            }
-            if (conn) {
-                const oldConn = conn;
-                conn = null;
-                if (!oldConn.isRelay) {
-                    try { oldConn.close(); } catch (e) {}
-                }
-            }
-            if (peer) {
-                try { peer.destroy(); } catch (e) {}
-                peer = null;
-            }
-
-            if (oldRelayClient) {
-                const flushAndEnd = (topic, payload) => {
-                    let ended = false;
-                    const endNow = () => {
-                        if (ended) return;
-                        ended = true;
-                        try { oldRelayClient.end(true); } catch (e) {}
-                    };
-                    try {
-                        oldRelayClient.publish(topic, JSON.stringify(payload), { qos: 1 }, endNow);
-                    } catch (e) {
-                        endNow();
-                    }
-                    setTimeout(endNow, 250);
-                };
-
-                if (notifyBye && oldRemoteSid && oldRelayTopics) {
-                    const targetTopic = wasHost ? oldRelayTopics.guest : oldRelayTopics.host;
-                    flushAndEnd(targetTopic, { __wc_ctrl: 'bye', from: oldRelaySid, to: oldRemoteSid });
-                } else if (notifyClosed && wasHost && !oldRemoteSid && oldRelayTopics) {
-                    flushAndEnd(oldRelayTopics.guest, { __wc_ctrl: 'closed', code: oldCode });
-                } else {
-                    try { oldRelayClient.end(true); } catch (e) {}
-                }
-            }
-
-            onlineColor = null;
-            currentRoomCode = '';
-            onlineGameOver = null;
-            myDrawOfferUsed = false;
-            peerSignaled = false;
-            peerSawUnavailable = false;
-            hideDrawOfferToast();
-            setOnlineActionButtonsVisible(false);
-            resetDrawButton();
-            const badge = document.getElementById('mode-badge');
-            if (badge) badge.title = '';
-            applyPlayerTheme(gameMode === 'pvp' && engine.turn === BLACK);
-            resetCopyButton();
-            const codeWrap = document.getElementById('host-code-wrap');
-            if (codeWrap) codeWrap.classList.add('hidden');
-            const codeDisplay = document.getElementById('host-code-display');
-            if (codeDisplay) codeDisplay.textContent = '----';
-            const joinWrap = document.getElementById('join-section-wrap');
-            if (joinWrap) joinWrap.classList.remove('hidden');
+        function resetDrawButton() {
+            const btn = document.getElementById('btn-offer-draw');
+            if (!btn) return;
+            btn.disabled = false;
+            btn.textContent = 'Draw';
+            btn.classList.remove('opacity-50', 'cursor-not-allowed');
         }
 
         function generateRoomCode() {
@@ -2413,15 +2371,284 @@
             return code;
         }
 
+        function cleanupOnline({ notifyClosed = false, notifyBye = false } = {}) {
+            onlineAttemptId += 1;
+            clearJoinTimeout();
+            clearRelayTimers();
+
+            const oldRoomCode = currentRoomCode;
+            const oldTopics = relayTopics;
+            const oldSid = relaySid;
+            const oldClient = relayClient;
+
+            if (notifyClosed && oldRoomCode && oldClient && oldTopics && oldTopics.guest) {
+                try {
+                    oldClient.publish(oldTopics.guest, JSON.stringify({
+                        __wc_ctrl: 'closed',
+                        code: oldRoomCode,
+                        from: oldSid
+                    }), { qos: 1 });
+                } catch (e) {}
+            }
+
+            if (conn) {
+                const oldConn = conn;
+                conn = null;
+                if (notifyBye) {
+                    try { oldConn.close(); } catch (e) {}
+                } else {
+                    try { oldConn.close(); } catch (e) {}
+                }
+            }
+
+            if (pendingPeerConn) {
+                const pc = pendingPeerConn;
+                pendingPeerConn = null;
+                try { pc.close(); } catch (e) {}
+            }
+
+            if (peer) {
+                const oldPeer = peer;
+                peer = null;
+                try { oldPeer.destroy(); } catch (e) {}
+            }
+
+            stopRelaySilent();
+            currentRoomCode = '';
+            onlineColor = null;
+
+            const hostWrap = document.getElementById('host-code-wrap');
+            const hostDisp = document.getElementById('host-code-display');
+            const joinWrap = document.getElementById('join-section-wrap');
+            if (hostWrap) hostWrap.classList.add('hidden');
+            if (hostDisp) hostDisp.textContent = '----';
+            if (joinWrap) joinWrap.classList.remove('hidden');
+
+            if (gameMode === 'pvp') {
+                applyPlayerTheme(engine.turn === BLACK);
+            } else if (gameMode === 'ai') {
+                applyPlayerTheme(false);
+            }
+        }
+
+        function syncPiecesImmediate() {
+            const activeIds = new Set();
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = engine.board[r][c];
+                    if (!p) continue;
+                    activeIds.add(p.id);
+
+                    let mesh = pieceMeshes.get(p.id);
+                    if (mesh && mesh.userData.type !== p.type) {
+                        piecesGroup.remove(mesh);
+                        pieceMeshes.delete(p.id);
+                        mesh = null;
+                    }
+                    if (!mesh) {
+                        mesh = createPieceMesh(p.type, p.color);
+                        mesh.userData.pieceId = p.id;
+                        pieceMeshes.set(p.id, mesh);
+                        piecesGroup.add(mesh);
+                    }
+                    mesh.visible = true;
+                    const pos = boardToWorld(r, c);
+                    mesh.position.set(pos.x, 0, pos.z);
+                    mesh.rotation.x = 0;
+                    mesh.rotation.z = 0;
+                    if (mesh.userData.badge) mesh.userData.badge.visible = showLabels;
+                }
+            }
+            for (const [id, mesh] of pieceMeshes.entries()) {
+                if (!activeIds.has(id)) {
+                    piecesGroup.remove(mesh);
+                    pieceMeshes.delete(id);
+                }
+            }
+        }
+
+        function refreshHighlights() {
+            if (isCrumbling) {
+                clearHighlights();
+                return;
+            }
+            const status = engine.getGameStatus();
+            const checkKingPos = status.inCheck ? engine.findKing(engine.turn) : null;
+            renderHighlights(selectedSquare, legalMovesForSelected, lastMoveInfo, checkKingPos);
+        }
+
+        function createHttpsTransport(sendUrl) {
+            return {
+                publish(topic, payload, opts, cb) {
+                    fetch(sendUrl, {
+                        method: 'POST',
+                        body: payload,
+                        headers: { 'Content-Type': 'text/plain' }
+                    }).then(() => { if (cb) cb(); }).catch(() => { if (cb) cb(); });
+                },
+                end() {
+                    if (httpsEventSource) {
+                        try { httpsEventSource.close(); } catch (e) {}
+                        httpsEventSource = null;
+                    }
+                }
+            };
+        }
+
+        function startHttpsHost(code, attemptId) {
+            if (attemptId !== onlineAttemptId || relayLocked || (conn && conn.open) || httpsEventSource) return;
+            const hostUrl = `${HTTPS_RELAY_BASE}${code}-h`;
+            const guestUrl = `${HTTPS_RELAY_BASE}${code}-g`;
+            const mySid = createSessionId('host');
+            relaySid = mySid;
+            relayTopics = { host: hostUrl, guest: guestUrl };
+            const statusEl = document.getElementById('online-status');
+            if (statusEl && !relayLocked && !(conn && conn.open)) {
+                statusEl.textContent = 'Waiting for opponent (HTTPS relay)...';
+            }
+            let activeAdapter = null;
+            let es = null;
+            try {
+                es = new EventSource(`${hostUrl}/sse`);
+            } catch (e) {
+                if (statusEl) statusEl.textContent = 'Could not reach any online relay server.';
+                return;
+            }
+            httpsEventSource = es;
+            const transport = createHttpsTransport(guestUrl);
+
+            es.onmessage = (ev) => {
+                if (attemptId !== onlineAttemptId) return;
+                let outer = null;
+                let msg = null;
+                try {
+                    outer = JSON.parse(ev.data);
+                    if (!outer || outer.event !== 'message' || !outer.message) return;
+                    msg = JSON.parse(outer.message);
+                } catch (e) {
+                    return;
+                }
+                if (!msg || typeof msg !== 'object') return;
+
+                if (msg.__wc_ctrl === 'hello' && msg.from) {
+                    if (relayLocked || (conn && conn.open)) {
+                        const ctrl = msg.from === relayRemoteSid ? 'welcome' : 'full';
+                        transport.publish(guestUrl, JSON.stringify({ __wc_ctrl: ctrl, from: mySid, to: msg.from }));
+                        return;
+                    }
+                    relayLocked = true;
+                    relayClient = transport;
+                    relayBrokerName = 'HTTPS';
+                    relayRemoteSid = msg.from;
+                    closePoolExcept(null);
+                    if (pendingPeerConn) {
+                        const pc = pendingPeerConn;
+                        pendingPeerConn = null;
+                        try { pc.close(); } catch (e) {}
+                    }
+                    if (peer) {
+                        const oldPeer = peer;
+                        peer = null;
+                        try { oldPeer.destroy(); } catch (e) {}
+                    }
+                    activeAdapter = createRelayAdapter(transport, guestUrl, mySid, msg.from);
+                    wireConnection(activeAdapter);
+                    transport.publish(guestUrl, JSON.stringify({ __wc_ctrl: 'welcome', from: mySid, to: msg.from }));
+                    activeAdapter._emitOpen();
+                } else if (msg.__wc_ctrl === 'bye' && msg.from === relayRemoteSid && activeAdapter) {
+                    activeAdapter._emitClose();
+                } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                    activeAdapter._emitData(msg);
+                }
+            };
+        }
+
+        function startHttpsGuest(code, attemptId) {
+            if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
+            const statusEl = document.getElementById('online-status');
+            if (statusEl) statusEl.textContent = `Trying HTTPS relay (port 443) for room ${code}...`;
+            const hostUrl = `${HTTPS_RELAY_BASE}${code}-h`;
+            const guestUrl = `${HTTPS_RELAY_BASE}${code}-g`;
+            const mySid = createSessionId('guest');
+            relaySid = mySid;
+            relayTopics = { host: hostUrl, guest: guestUrl };
+            let matched = false;
+            let activeAdapter = null;
+            let es = null;
+            try {
+                es = new EventSource(`${guestUrl}/sse`);
+            } catch (e) {
+                cleanupOnline({ notifyClosed: false, notifyBye: false });
+                if (statusEl) statusEl.textContent = 'Could not reach any online relay server.';
+                return;
+            }
+            httpsEventSource = es;
+            const transport = createHttpsTransport(hostUrl);
+
+            const sendHello = () => {
+                if (matched || attemptId !== onlineAttemptId) return;
+                transport.publish(hostUrl, JSON.stringify({ __wc_ctrl: 'hello', from: mySid }));
+            };
+
+            es.onopen = () => {
+                if (attemptId !== onlineAttemptId || matched) return;
+                sendHello();
+                relayHelloTimers.push(setInterval(sendHello, 1500));
+            };
+
+            clearJoinTimeout();
+            joinTimeoutTimer = setTimeout(() => {
+                if (!matched && attemptId === onlineAttemptId) {
+                    cleanupOnline({ notifyClosed: false, notifyBye: false });
+                    if (statusEl) statusEl.textContent = `Room ${code} did not respond on HTTPS relay either. Make sure both tabs are updated and open.`;
+                }
+            }, 12000);
+
+            es.onmessage = (ev) => {
+                if (attemptId !== onlineAttemptId) return;
+                let outer = null;
+                let msg = null;
+                try {
+                    outer = JSON.parse(ev.data);
+                    if (!outer || outer.event !== 'message' || !outer.message) return;
+                    msg = JSON.parse(outer.message);
+                } catch (e) {
+                    return;
+                }
+                if (!msg || typeof msg !== 'object') return;
+
+                if (msg.__wc_ctrl === 'welcome' && msg.to === mySid && !matched) {
+                    matched = true;
+                    clearRelayTimers();
+                    clearJoinTimeout();
+                    relayClient = transport;
+                    relayBrokerName = 'HTTPS';
+                    relayRemoteSid = msg.from;
+                    activeAdapter = createRelayAdapter(transport, hostUrl, mySid, msg.from);
+                    wireConnection(activeAdapter);
+                    activeAdapter._emitOpen();
+                } else if (msg.__wc_ctrl === 'full' && msg.to === mySid && !matched) {
+                    cleanupOnline({ notifyClosed: false, notifyBye: false });
+                    if (statusEl) statusEl.textContent = `Room ${code} is already full.`;
+                } else if (msg.__wc_ctrl === 'closed' && (!msg.code || msg.code === code) && !matched) {
+                    cleanupOnline({ notifyClosed: false, notifyBye: false });
+                    if (statusEl) statusEl.textContent = `Room ${code} does not exist or was deleted.`;
+                } else if (msg.__wc_ctrl === 'bye' && msg.from === relayRemoteSid && activeAdapter) {
+                    activeAdapter._emitClose();
+                } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                    activeAdapter._emitData(msg);
+                }
+            };
+        }
+
         function startRelayHost(code, attemptId, showWaitingIfPeerPending = false, mqttWaitCount = 0) {
-            if (attemptId !== onlineAttemptId || relayClient || (conn && conn.open)) return;
+            if (attemptId !== onlineAttemptId || relayClient || relayPool.length > 0 || (conn && conn.open)) return;
             if (typeof mqtt === 'undefined') {
-                // Retry briefly in case the async mqtt.js script is still downloading
-                if (mqttWaitCount < 4) {
-                    setTimeout(() => startRelayHost(code, attemptId, showWaitingIfPeerPending, mqttWaitCount + 1), 800);
-                } else if (showWaitingIfPeerPending && (!peer || !peer.open)) {
-                    const statusEl = document.getElementById('online-status');
-                    if (statusEl) statusEl.textContent = 'Could not reach online servers. Check your connection.';
+                // Retry briefly in case the async mqtt.js script or fallback CDN is still downloading
+                if (mqttWaitCount < 8) {
+                    setTimeout(() => startRelayHost(code, attemptId, showWaitingIfPeerPending, mqttWaitCount + 1), 750);
+                } else {
+                    startHttpsHost(code, attemptId);
                 }
                 return;
             }
@@ -2429,11 +2656,11 @@
             const mySid = createSessionId('host');
             relayTopics = topics;
             relaySid = mySid;
+            relayLocked = false;
             let activeAdapter = null;
 
-            connectMqttBroker(
+            connectAllMqttBrokers(
                 {
-                    clientId: `wc_h_${code}_${Math.random().toString(16).slice(2, 8)}`,
                     will: {
                         topic: topics.guest,
                         payload: JSON.stringify({ __wc_ctrl: 'bye', from: mySid }),
@@ -2441,25 +2668,26 @@
                         retain: false
                     }
                 },
+                `wc_h${code}`,
                 attemptId,
-                (client) => {
-                    if (attemptId !== onlineAttemptId || (conn && conn.open)) {
-                        try { client.end(true); } catch (e) {}
+                (broker, client, isFirst, connectedNames) => {
+                    if (attemptId !== onlineAttemptId || (relayLocked && client !== relayClient) || (conn && conn.open && client !== relayClient)) {
+                        endMqttClientGracefully(client);
                         return;
                     }
-                    relayClient = client;
                     client.subscribe(topics.host, { qos: 1 }, (err) => {
-                        if (err || attemptId !== onlineAttemptId || (conn && conn.open)) return;
+                        if (err || attemptId !== onlineAttemptId || relayLocked || (conn && conn.open)) return;
                         if (showWaitingIfPeerPending || document.getElementById('host-code-wrap').classList.contains('hidden')) {
                             document.getElementById('host-code-display').textContent = code;
                             document.getElementById('host-code-wrap').classList.remove('hidden');
-                            const statusEl = document.getElementById('online-status');
-                            if (statusEl && (!peer || !peer.open)) {
-                                statusEl.textContent = 'Waiting for opponent (global relay ready)...';
-                            }
+                        }
+                        const statusEl = document.getElementById('online-status');
+                        if (statusEl && !relayLocked && !(conn && conn.open)) {
+                            statusEl.textContent = `Waiting for opponent (relay: ${connectedNames.join(', ')})...`;
                         }
                     });
 
+                    if (!isFirst) return;
                     client.on('message', (topic, payload) => {
                         if (topic !== topics.host || attemptId !== onlineAttemptId) return;
                         let msg = null;
@@ -2471,17 +2699,23 @@
                         if (!msg || typeof msg !== 'object') return;
 
                         if (msg.__wc_ctrl === 'hello' && msg.from) {
-                            if (conn && conn.open) {
-                                const ctrl = (activeAdapter && msg.from === relayRemoteSid) ? 'welcome' : 'full';
-                                client.publish(topics.guest, JSON.stringify({
-                                    __wc_ctrl: ctrl,
-                                    from: mySid,
-                                    to: msg.from
-                                }), { qos: 1 });
+                            if (relayLocked || (conn && conn.open)) {
+                                if (client === relayClient && activeAdapter) {
+                                    const ctrl = msg.from === relayRemoteSid ? 'welcome' : 'full';
+                                    client.publish(topics.guest, JSON.stringify({
+                                        __wc_ctrl: ctrl,
+                                        from: mySid,
+                                        to: msg.from
+                                    }), { qos: 1 });
+                                }
                                 return;
                             }
+                            relayLocked = true;
+                            relayClient = client;
+                            relayBrokerName = broker.name;
                             relayRemoteSid = msg.from;
-                            // Quietly close PeerJS now that the relay channel won the handshake
+                            // Close all other idle relay sockets and PeerJS now that this broker matched
+                            closePoolExcept(client);
                             if (pendingPeerConn) {
                                 const pc = pendingPeerConn;
                                 pendingPeerConn = null;
@@ -2500,34 +2734,73 @@
                                 to: msg.from
                             }), { qos: 1 });
                             activeAdapter._emitOpen();
-                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && activeAdapter) {
+                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && client === relayClient && activeAdapter) {
                             activeAdapter._emitClose();
-                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && client === relayClient && activeAdapter) {
                             activeAdapter._emitData(msg);
                         }
                     });
                 },
-                () => {
-                    if (attemptId === onlineAttemptId && (!peer || !peer.open)) {
-                        const statusEl = document.getElementById('online-status');
-                        if (statusEl) statusEl.textContent = 'Could not reach online servers. Check your connection.';
+                (connectedNames) => {
+                    if (attemptId === onlineAttemptId && connectedNames.length === 0) {
+                        startHttpsHost(code, attemptId);
                     }
                 }
             );
         }
 
-        function startRelayGuest(code, attemptId) {
+        function startRelayGuest(code, attemptId, mqttWaitCount = 0) {
+            if (attemptId !== onlineAttemptId) return;
             const statusEl = document.getElementById('online-status');
+            if (typeof mqtt === 'undefined') {
+                if (mqttWaitCount < 8) {
+                    if (statusEl) statusEl.textContent = `Loading global relay for room ${code}...`;
+                    setTimeout(() => startRelayGuest(code, attemptId, mqttWaitCount + 1), 750);
+                } else {
+                    const msg = peerSawUnavailable
+                        ? `Room ${code} does not exist or was deleted.`
+                        : (peerSignaled
+                            ? 'Direct link blocked and the relay library failed to load.'
+                            : 'Could not reach online servers. Check your internet connection.');
+                    cleanupOnline({ notifyClosed: false, notifyBye: false });
+                    if (statusEl) statusEl.textContent = msg;
+                }
+                return;
+            }
+
             const topics = getRelayTopics(code);
             const mySid = createSessionId('guest');
             relayTopics = topics;
             relaySid = mySid;
             let matched = false;
             let activeAdapter = null;
+            let timeoutArmed = false;
+            let reachedBrokers = [];
 
-            connectMqttBroker(
+            const armTimeout = () => {
+                if (timeoutArmed) return;
+                timeoutArmed = true;
+                clearJoinTimeout();
+                joinTimeoutTimer = setTimeout(() => {
+                    if (!matched && attemptId === onlineAttemptId) {
+                        const relayList = reachedBrokers.join(', ');
+                        const msg = reachedBrokers.length === 0
+                            ? (peerSignaled
+                                ? 'Direct link blocked and no relay server could be reached.'
+                                : 'Could not reach any online relay server. Check firewall/internet.')
+                            : (peerSawUnavailable
+                                ? `Room ${code} does not exist or was deleted.`
+                                : (peerSignaled
+                                    ? `Found room ${code}, direct link blocked, and no relay reply on ${relayList}. Make sure the host tab is updated and open.`
+                                    : `Room ${code} did not respond on ${relayList}.`));
+                        cleanupOnline({ notifyClosed: false, notifyBye: false });
+                        if (statusEl) statusEl.textContent = msg;
+                    }
+                }, 10000);
+            };
+
+            connectAllMqttBrokers(
                 {
-                    clientId: `wc_g_${code}_${Math.random().toString(16).slice(2, 8)}`,
                     will: {
                         topic: topics.host,
                         payload: JSON.stringify({ __wc_ctrl: 'bye', from: mySid }),
@@ -2535,15 +2808,16 @@
                         retain: false
                     }
                 },
+                `wc_g${code}`,
                 attemptId,
-                (client) => {
-                    if (attemptId !== onlineAttemptId) {
-                        try { client.end(true); } catch (e) {}
+                (broker, client, isFirst, connectedNames) => {
+                    if (attemptId !== onlineAttemptId || (matched && client !== relayClient)) {
+                        endMqttClientGracefully(client);
                         return;
                     }
-                    relayClient = client;
+                    reachedBrokers = connectedNames;
                     client.subscribe(topics.guest, { qos: 1 }, (err) => {
-                        if (err || attemptId !== onlineAttemptId) return;
+                        if (err || attemptId !== onlineAttemptId || matched) return;
 
                         const sendHello = () => {
                             if (matched || attemptId !== onlineAttemptId) return;
@@ -2555,22 +2829,16 @@
                             } catch (e) {}
                         };
                         sendHello();
-                        relayHelloTimer = setInterval(sendHello, 1200);
-
-                        clearJoinTimeout();
-                        joinTimeoutTimer = setTimeout(() => {
-                            if (!matched && attemptId === onlineAttemptId) {
-                                const msg = peerSawUnavailable
-                                    ? `Room ${code} does not exist or was deleted.`
-                                    : (peerSignaled
-                                        ? `Found room ${code}, but direct and relay connections timed out.`
-                                        : `Room ${code} does not exist or is no longer available.`);
-                                cleanupOnline({ notifyClosed: false, notifyBye: false });
-                                if (statusEl) statusEl.textContent = msg;
-                            }
-                        }, 6500);
+                        if (isFirst) {
+                            relayHelloTimers.push(setInterval(sendHello, 1200));
+                        }
+                        if (statusEl && !matched) {
+                            statusEl.textContent = `Searching relays (${connectedNames.join(', ')}) for room ${code}...`;
+                        }
+                        armTimeout();
                     });
 
+                    if (!isFirst) return;
                     client.on('message', (topic, payload) => {
                         if (topic !== topics.guest || attemptId !== onlineAttemptId) return;
                         let msg = null;
@@ -2585,32 +2853,29 @@
                             matched = true;
                             clearRelayTimers();
                             clearJoinTimeout();
+                            relayClient = client;
+                            relayBrokerName = broker.name;
                             relayRemoteSid = msg.from;
+                            closePoolExcept(client);
                             activeAdapter = createRelayAdapter(client, topics.host, mySid, msg.from);
                             wireConnection(activeAdapter);
                             activeAdapter._emitOpen();
                         } else if (msg.__wc_ctrl === 'full' && msg.to === mySid && !matched) {
                             cleanupOnline({ notifyClosed: false, notifyBye: false });
                             if (statusEl) statusEl.textContent = `Room ${code} is already full.`;
-                        } else if (msg.__wc_ctrl === 'closed' && !matched) {
+                        } else if (msg.__wc_ctrl === 'closed' && (!msg.code || msg.code === code) && !matched) {
                             cleanupOnline({ notifyClosed: false, notifyBye: false });
                             if (statusEl) statusEl.textContent = `Room ${code} does not exist or was deleted.`;
-                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && activeAdapter) {
+                        } else if (msg.__wc_ctrl === 'bye' && msg.from && msg.from === relayRemoteSid && client === relayClient && activeAdapter) {
                             activeAdapter._emitClose();
-                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && activeAdapter) {
+                        } else if (msg.__wc_data !== undefined && msg.from === relayRemoteSid && msg.to === mySid && client === relayClient && activeAdapter) {
                             activeAdapter._emitData(msg);
                         }
                     });
                 },
-                () => {
-                    if (attemptId === onlineAttemptId) {
-                        const msg = peerSawUnavailable
-                            ? `Room ${code} does not exist or was deleted.`
-                            : (peerSignaled
-                                ? 'Direct link blocked by firewall and relay server is unreachable.'
-                                : 'Could not reach online servers. Check your internet connection.');
-                        cleanupOnline({ notifyClosed: false, notifyBye: false });
-                        if (statusEl) statusEl.textContent = msg;
+                (connectedNames) => {
+                    if (!matched && connectedNames.length === 0 && attemptId === onlineAttemptId) {
+                        startHttpsGuest(code, attemptId);
                     }
                 }
             );
@@ -2660,8 +2925,8 @@
                     }
                     document.getElementById('host-code-display').textContent = code;
                     document.getElementById('host-code-wrap').classList.remove('hidden');
-                    statusEl.textContent = 'Waiting for opponent to join...';
-                    // Also listen on global relay in the background for players behind strict NATs/firewalls
+                    statusEl.textContent = 'Waiting for opponent (connecting relays...)';
+                    // Listen on all global relays in the background for players behind strict NATs/firewalls
                     startRelayHost(code, attemptId, false);
                 });
                 peer.on('connection', (connection) => {
@@ -2681,22 +2946,14 @@
                         clearTimeout(relayHostStartTimer);
                         relayHostStartTimer = null;
                     }
-                    if (typeof mqtt !== 'undefined') {
-                        startRelayHost(code, attemptId, true);
-                    } else {
-                        statusEl.textContent = `Error: ${err.message || err.type}`;
-                    }
+                    startRelayHost(code, attemptId, true);
                 });
             } catch (err) {
                 if (relayHostStartTimer) {
                     clearTimeout(relayHostStartTimer);
                     relayHostStartTimer = null;
                 }
-                if (typeof mqtt !== 'undefined') {
-                    startRelayHost(code, attemptId, true);
-                } else {
-                    statusEl.textContent = `Could not start online room: ${err.message || err}`;
-                }
+                startRelayHost(code, attemptId, true);
             }
         }
 
@@ -2739,14 +2996,6 @@
                     peer = null;
                     try { oldPeer.destroy(); } catch (e) {}
                 }
-                if (typeof mqtt === 'undefined') {
-                    const msg = peerSawUnavailable
-                        ? `Room ${code} does not exist or was deleted.`
-                        : `Could not connect directly to room ${code} (firewall/NAT).`;
-                    cleanupOnline({ notifyClosed: false, notifyBye: false });
-                    statusEl.textContent = msg;
-                    return;
-                }
                 if (reasonText) statusEl.textContent = reasonText;
                 startRelayGuest(code, attemptId);
             };
@@ -2764,14 +3013,14 @@
                     const connection = peer.connect(PEER_PREFIX + code, { reliable: true });
                     peerSignaled = true;
                     wireConnection(connection, () => {
-                        tryRelayFallback(`Direct link blocked — trying global relay for room ${code}...`);
+                        tryRelayFallback(`Direct link blocked — trying global relays for room ${code}...`);
                     });
 
                     try {
                         connection.on('iceStateChanged', (state) => {
                             if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
                             if (state === 'failed' || state === 'closed') {
-                                tryRelayFallback(`Direct link blocked — trying global relay for room ${code}...`);
+                                tryRelayFallback(`Direct link blocked — trying global relays for room ${code}...`);
                             }
                         });
                     } catch (e) {}
@@ -2779,28 +3028,28 @@
                     clearRelayTimers();
                     relayFallbackTimer = setTimeout(() => {
                         if (attemptId === onlineAttemptId && (!conn || !conn.open)) {
-                            tryRelayFallback(`Direct link slow/blocked — trying global relay for room ${code}...`);
+                            tryRelayFallback(`Direct link slow/blocked — trying global relays for room ${code}...`);
                         }
-                    }, 7000);
+                    }, 4000);
                 });
                 peer.on('error', (err) => {
                     if (attemptId !== onlineAttemptId || (conn && conn.open)) return;
                     if (err && err.type === 'peer-unavailable') {
                         peerSawUnavailable = true;
                         peerSignaled = false;
-                        tryRelayFallback(`Checking global relay for room ${code}...`);
+                        tryRelayFallback(`Checking global relays for room ${code}...`);
                     } else {
-                        tryRelayFallback(`Direct signaling failed — trying global relay for room ${code}...`);
+                        tryRelayFallback(`Direct signaling failed — trying global relays for room ${code}...`);
                     }
                 });
                 clearJoinTimeout();
                 joinTimeoutTimer = setTimeout(() => {
                     if (attemptId === onlineAttemptId && !relayStarted && (!conn || !conn.open)) {
-                        tryRelayFallback(`Direct signaling timed out — trying global relay for room ${code}...`);
+                        tryRelayFallback(`Direct signaling timed out — trying global relays for room ${code}...`);
                     }
-                }, 5000);
+                }, 4000);
             } catch (err) {
-                tryRelayFallback(`Direct link unavailable — trying global relay for room ${code}...`);
+                tryRelayFallback(`Direct link unavailable — trying global relays for room ${code}...`);
             }
         }
 
@@ -2829,7 +3078,9 @@
                 document.getElementById('btn-new-game').classList.add('hidden');
                 const badge = document.getElementById('mode-badge');
                 badge.textContent = `Room ${currentRoomCode}`;
-                badge.title = connection.isRelay ? 'Connected via Global Cloud Relay' : 'Connected via Direct P2P';
+                badge.title = connection.isRelay
+                    ? `Connected via Global Cloud Relay (${relayBrokerName || 'MQTT'})`
+                    : 'Connected via Direct P2P';
                 applyPlayerTheme(onlineColor === BLACK);
                 setOnlineActionButtonsVisible(true);
                 resetDrawButton();
