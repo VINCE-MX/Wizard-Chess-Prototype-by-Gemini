@@ -3765,7 +3765,7 @@
             if (statusEl) {
                 if (onlineColor === WHITE && currentRoomCode && (!conn || !conn.open)) {
                     statusEl.textContent = lastHostWaitingStatus || 'Waiting for opponent...';
-                } else if (!currentRoomCode) {
+                } else {
                     statusEl.textContent = '';
                 }
             }
